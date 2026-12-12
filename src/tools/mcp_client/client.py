@@ -23,6 +23,7 @@ import asyncio  # 用来创建后台任务
 import os  # 【第 33.5.2 轮】合并子进程环境变量时要读当前进程的 os.environ
 import shutil  # 【第 30.1 轮】把配置里的裸命令（npx / python）解析成真实可执行路径
 import sys  # 【第 32 轮】打不开日志文件时，退回把 MCP 子进程的 stderr 交给它
+import time  # 【2026-11-30】失败信息里带上"这一台花了多久"，超时和真故障才好区分
 from typing import Dict, List, Optional  # 类型标注工具（Dict/List 供 /mcp 的状态快照使用）
 from contextlib import AsyncExitStack  # "异步资源栈"：统一管理多个需要关闭的东西
 from pathlib import Path  # 路径处理，用来判断配置文件在不在
@@ -44,10 +45,18 @@ load_dotenv()  # load environment variables from .env（把配置读进来）
 #   服务器读不到 token 文件后挂住。原来这里没有上限，一个服务器就能把整个
 #   _connect_all 拖住，排在后面的服务器永远轮不到。
 #
-# 为什么是 8 秒：给 npx 冷启动留余量（实测单个 2~5 秒），同时保证真卡住的那个
-#   不会把 5 个服务器的串行等待拖成分钟级。超时的服务器会被记成"连接失败"，
-#   /mcp 面板里能看到具体原因。
-MCP_SERVER_TIMEOUT = 8.0
+# 【2026-11-30 从 8 秒放宽到 20 秒】原因是一次实测失败：
+#   用户本机 weather 正常情况下握手 1.8 秒，但有一次被记成"连接失败"，且原因是空字符串
+#   ——那正是 wait_for 抛出的 TimeoutError（str 为空，看日志完全看不出所以然）。
+#   当时机器刚换掉 34 个 pywin32 二进制，安全软件正在重新扫描子进程，冷启动被拖慢。
+#   同一批实测里 12306 稳定要 5.6 秒，8 秒只剩 2.4 秒余量，npx 首次下载依赖时必然超。
+#
+# 为什么放宽是安全的：这个上限已经不再决定界面响不响应。
+#   用户看得到的那条等待上限是 tool_manager 里的 MCP_READY_TIMEOUT（6 秒）——
+#   超时就让内置工具先开工，连接继续在后台跑。所以这里真正的作用只剩"别让一个
+#   死掉的服务器把串行链永久堵住"，20 秒足够完成这个职责，同时把"慢但能连上"的
+#   服务器留在连接列表里，而不是误判成失败。
+MCP_SERVER_TIMEOUT = 20.0
 
 # 【2026-11-18 删除】这里原来有一行 `from anthropic import Anthropic`，
 #   注释自己写着"导入了但没用到（残留代码，可以删）"，实测确认整个仓库里
@@ -209,6 +218,11 @@ class MCPClient:
             if server is None:  # 【2026-11-06 优化】理论上不会发生，但防一手
                 continue  # 跳过
 
+            # 【2026-11-30】计时从一个服务器的"拉起进程"开始，而不是从握手开始：
+            #   超时排查里真正有用的问题是"这台总共花了多久"，进程启动同样是成本
+            #   （Windows 上安全软件扫描新 exe 就能吃掉几秒）。
+            started_at = time.monotonic()
+
             try:  # 【2026-11-06 优化】每个服务器单独 try：
                 #   原来只要有一个服务器启动失败（路径写错、依赖没装），
                 #   异常会一路抛到 get_connected()，导致所有外部工具都用不了，
@@ -258,12 +272,20 @@ class MCPClient:
                 await asyncio.wait_for(session.initialize(), timeout=MCP_SERVER_TIMEOUT)
                 self.connections[name] = session  # 【第 31 轮】按名字存，/mcp 靠它判断"这个连上了"
             except Exception as e:  # 这个服务器连接失败
-                print(f"[MCP] 连接服务器 '{name}' 失败：{e}（已跳过，其他工具不受影响）")
+                # 【2026-11-30】这一行原来只打 {e}，于是 wait_for 超时的 TimeoutError
+                #   （str 为空）打出来就是"失败：（已跳过…）"，冒号后面什么都没有，
+                #   用户完全看不出是超时还是被拒。现在把类型和耗时一起打出来，
+                #   和下面写进 failures 的口径保持一致。
+                elapsed = time.monotonic() - started_at
+                reason = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+                print(f"[MCP] 连接服务器 '{name}' 失败：{reason}（耗时 {elapsed:.1f}s，已跳过，其他工具不受影响）")
                 # 打印原因后继续下一个，不中断整体流程
                 # 【第 31 轮】把原因也记下来：启动时那一行滚过去就没了，
                 # 用户回头看 /mcp 时得能看到"为什么这个没连上"。
                 # 带上异常类型：有些异常（比如被取消）str 是空的，只留 {e} 会得到一行空白。
-                self.failures[name] = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+                # 【2026-11-30】再带上耗时：5.1s 失败和 20.0s 失败是完全不同的两件事，
+                #   前者是"服务器自己死了"，后者才可能是超时。
+                self.failures[name] = f"{reason}（耗时 {elapsed:.1f}s）"
 
     # 【2026-11-12 第 31 轮】这里原来有一个 get_sessions()，返回纯会话列表。
     #   现在删掉了：调用方（ToolManager）拿不到每条会话对应的服务器名字，
