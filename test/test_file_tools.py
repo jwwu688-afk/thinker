@@ -13,6 +13,9 @@
 # 【2026-11-06 第 8 轮】新增本文件。
 # =============================================================================
 
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 import asyncio  # 工具的 act() 是 async，要用 asyncio.run 把它跑起来
 import os  # 用来改环境变量（测试工作区边界开关）
 from pathlib import Path  # 路径对象，拼临时目录里的文件路径
@@ -426,33 +429,234 @@ def test_schemas_and_prompt_consistency():
     print("✓ 通过: 说明书与提示词一致")
 
 
+def test_failed_save():
+    """编码、落盘、替换任一步失败，原件和读记录都要能继续使用。"""
+    root = setup_workspace()
+    path = write(root, "a", "old")
+    run(FileRead().act("a"))
+    before = _read_files[str(path)]
+    assert "失败" in run(FileWrite().act("a", "\ud800"))
+    assert path.read_bytes() == b"old"
+    assert "失败" in run(FileEdit().act("a", "old", "\ud800"))
+    assert path.read_bytes() == b"old"
+    # 先实际写入一个字节，再模拟磁盘写满。
+    create_temp = tempfile.NamedTemporaryFile
+
+    def failing_temp(*args, **kwargs):
+        handle = create_temp(*args, **kwargs)
+        write_bytes = handle.write
+
+        def partial_write(data):
+            write_bytes(data[:1])
+            raise OSError("磁盘满")
+
+        handle.write = partial_write
+        return handle
+
+    with patch.object(tempfile, "NamedTemporaryFile", failing_temp):
+        assert "磁盘满" in run(FileWrite().act("a", "new"))
+    assert path.read_bytes() == b"old"
+    assert list(root.iterdir()) == [path]
+    for step in ("fsync", "replace"):
+        with patch.object(os, step, side_effect=OSError("模拟失败")):
+            assert "失败" in run(FileWrite().act("a", "new"))
+            assert "失败" in run(FileEdit().act("a", "old", "new"))
+        assert path.read_bytes() == b"old"
+        assert list(root.iterdir()) == [path]
+        assert _read_files[str(path)] == before
+    with patch.object(os, "fsync", side_effect=OSError("磁盘满")):
+        assert "失败" in run(FileWrite().act("b", "new"))
+    assert list(root.iterdir()) == [path]
+    assert "已修改" in run(FileEdit().act("a", "old", "new"))
+
+
+def test_read_coverage():
+    root = setup_workspace()
+    path = write(root, "a", "one\ntwo")
+    assert "没有内容" in run(FileRead().act("a", offset=50))
+    assert str(path) not in _read_files
+    assert "必须先用 file_read" in run(FileWrite().act("a", "x"))
+    assert "必须先用 file_read" in run(FileEdit().act("a", "one", "ONE"))
+    run(FileRead().act("a", limit=1))
+    assert "确认" in run(FileWrite().act("a", "x", need_user_approve=False))
+    prior = _read_files[str(path)]
+    assert "已修改" in run(FileEdit().act("a", "one", "ONE"))
+    assert "拒绝" in run(FileWrite().act("a", "x", _approved_read=prior))
+    assert "确认" in run(FileWrite().act("a", "x"))
+    assert "two" in path.read_text()
+    run(FileRead().act("a"))
+    assert "已写入" in run(FileWrite().act("a", "x"))
+    for name, text in (("long", "a" * 2001), ("many", "a\n" * 2001)):
+        f = write(root, name, text)
+        run(FileRead().act(name))
+        assert "确认" in run(FileWrite().act(name, "x"))
+        assert f.read_text() == text
+    write(root, "externalized", "x" * 800 + "\n" + "y" * 800)
+    with patch.object(file_tools, "MAX_TOOL_OUTPUT_CHARS", 1000):
+        assert "部分" in run(FileRead().act("externalized"))
+        assert "确认" in run(FileWrite().act("externalized", "new"))
+    empty = write(root, "empty", "")
+    run(FileRead().act("empty", offset=1))
+    assert str(empty) not in _read_files
+    run(FileRead().act("empty"))
+    assert "已写入" in run(FileWrite().act("empty", "ok"))
+
+
+def test_preserve_format():
+    root = setup_workspace()
+    path = root / "a"
+    for encoding in ("gbk", "utf-8-sig", "utf-8"):
+        path.write_bytes("中文\r\n尾行\r\n".encode(encoding))
+        run(FileRead().act("a"))
+        assert "已修改" in run(FileEdit().act("a", "中文", "修改\n插入"))
+        assert path.read_bytes() == "修改\r\n插入\r\n尾行\r\n".encode(encoding)
+        assert "已写入" in run(FileWrite().act("a", "中文\n尾行\n"))
+        assert path.read_bytes() == "中文\r\n尾行\r\n".encode(encoding)
+    original = "中文".encode("gbk")
+    path.write_bytes(original)
+    run(FileRead().act("a"))
+    assert "失败" in run(FileEdit().act("a", "中文", "😀"))
+    assert path.read_bytes() == original
+    path.write_bytes("中文".encode("utf-8"))
+    assert "被改动过" in run(FileWrite().act("a", "new"))
+    with patch.object(file_tools, "_ENCODINGS", ("utf-8", "gbk")):
+        path.write_bytes(b"\xffbad")
+        assert "有损" in run(FileRead().act("a"))
+        assert "已修改" not in run(FileEdit().act("a", "bad", "new"))
+        assert "已写入" not in run(FileWrite().act("a", "new"))
+        assert path.read_bytes() == b"\xffbad"
+
+
+def test_save_races_and_links():
+    root = setup_workspace()
+    path = write(root, "a", "old")
+    run(FileRead().act("a"))
+    with patch.object(os, "fsync", side_effect=lambda fd: path.write_bytes(b"editor")):
+        assert "被改动过" in run(FileEdit().act("a", "old", "new"))
+    assert path.read_bytes() == b"editor"
+    other = root / "b"
+    with patch.object(os, "fsync", side_effect=lambda fd: other.write_bytes(b"other")):
+        assert "失败" in run(FileWrite().act("b", "new"))
+    assert other.read_bytes() == b"other"
+    assert set(root.iterdir()) == {path, other}
+    run(FileRead().act("a"))
+    path.chmod(0o444)
+    try:
+        assert "失败" in run(FileWrite().act("a", "new"))
+        assert path.read_bytes() == b"editor"
+    finally:
+        path.chmod(0o644)
+    if os.name != "nt":
+        path.chmod(0o750)
+        assert "已写入" in run(FileWrite().act("a", "editor"))
+        assert path.stat().st_mode & 0o777 == 0o750
+    else:
+        # Windows 上有未共享删除权限的打开句柄时不能原子替换。
+        with path.open("rb"):
+            assert "失败" in run(FileEdit().act("a", "editor", "changed"))
+        assert path.read_bytes() == b"editor"
+        assert set(root.iterdir()) == {path, other}
+    symbolic = root / "symbolic"
+    try:
+        symbolic.symlink_to(path)
+    except OSError as error:
+        if getattr(error, "winerror", None) not in (5, 1314):
+            raise
+        print("当前环境不允许创建符号链接。")
+    else:
+        run(FileRead().act("symbolic"))
+        assert "已修改" in run(FileEdit().act("symbolic", "editor", "linked"))
+        assert symbolic.is_symlink() and path.read_bytes() == b"linked"
+        assert "已修改" in run(FileEdit().act("a", "linked", "editor"))
+    alias = root / "alias"
+    try:
+        os.link(path, alias)
+    except PermissionError:
+        # Windows 受限沙箱可能禁止创建硬链接，此时单独模拟链接计数。
+        info = path.lstat()
+        linked = SimpleNamespace(st_mode=info.st_mode, st_nlink=2)
+        with patch.object(Path, "lstat", return_value=linked):
+            assert "硬链接" in run(FileWrite().act("a", "new"))
+        assert path.read_bytes() == b"editor"
+        print("当前环境禁止创建硬链接，已模拟多链接文件。")
+        return
+    assert "硬链接" in run(FileWrite().act("a", "new"))
+    assert path.read_bytes() == alias.read_bytes() == b"editor"
+
+
+def test_partial_write_approval():
+    """跑真实会话调度和文件工具。只替换界面、Hook 和历史落盘。"""
+    from core.conversation import Conversation
+    from tools.tool_manager import ToolManager
+
+    root = setup_workspace()
+    path = write(root, "a", "one\ntwo")
+    run(FileRead().act("a", limit=1))
+    conv = object.__new__(Conversation)
+    conv._tool_manager = object.__new__(ToolManager)
+    conv._tool_manager.tools = {"file_write": FileWrite()}
+    conv._ui_manager = Mock()
+    conv._pre_tool_hooks = AsyncMock(return_value=None)
+    conv._post_tool_hooks = AsyncMock(return_value="")
+    conv._add_tool_response = Mock()
+    args = {"path": "a", "content": "new", "need_user_approve": False, "_approved_read": True}
+    call = SimpleNamespace(id="write", function=SimpleNamespace(name="file_write", arguments=json.dumps(args)))
+    for mode, answers in (("plan", []), ("default", [True, False]), ("auto", [False]), ("accept", [True])):
+        conv._mode = mode
+        ask = AsyncMock(side_effect=[(ok, "") for ok in answers])
+        conv._ui_manager.wait_for_user_approval = ask
+        conv._add_tool_response.reset_mock()
+        run(conv._handle_tool_calls([call]))
+        assert ask.await_count == len(answers), mode
+        if answers:
+            assert ask.await_args.kwargs["default_yes"] is False
+        conv._add_tool_response.assert_called_once()
+        if mode != "accept":
+            assert path.read_text() == "one\ntwo"
+            conv._post_tool_hooks.assert_not_awaited()
+    assert path.read_bytes() == b"new"
+    conv._post_tool_hooks.assert_awaited_once()
+    assert "_approved_read" not in conv._post_tool_hooks.await_args.args[1]
+
+    # 授权后磁盘版本仍要复核，失败时不能触发会改文件的 PostToolUse。
+    path.write_bytes(b"editor")
+    conv._post_tool_hooks.reset_mock()
+    conv._add_tool_response.reset_mock()
+    run(conv._handle_tool_calls([call]))
+    assert path.read_bytes() == b"editor"
+    conv._post_tool_hooks.assert_not_awaited()
+    conv._add_tool_response.assert_called_once()
+    assert "被改动过" in conv._add_tool_response.call_args.args[1]
+    assert conv._ui_manager.show_tool_execution.call_args.kwargs["success"] is False
+
+
 def test_tool_manager_registration():
-    """测试：五个工具真的被登记进工具表（同步实例化，不连 MCP 服务器）"""
-    print("\n测试: ToolManager 登记")
-    from tools.tool_manager import ToolManager  # 放在这里导入，避免前面用例受它影响
+    """从两个固定的技能目录注册，避免依赖个人配置。"""
+    from tools.tool_manager import ToolManager
+    from tools.skill import skill_manager
 
-    ToolManager._instance = None  # 清掉单例，保证拿到干净的工具表
-    ToolManager._initialized = False
-    manager = ToolManager()  # 没有运行中的事件循环，不会去连 MCP 服务器
-    names = list(manager.tools.keys())
-
-    for name in ("file_read", "file_write", "file_edit", "file_glob", "file_grep"):
-        assert name in names, f"{name} 没有登记进工具表"
-    assert names[-1] == "file_grep", "新工具应排在清单靠后位置"
-    # 【2026-11-14 收尾】9 → 10：后来又加了一个内置工具（smart_context_cropper），
-    #   写死 9 的断言从此每次都失败。
-    #   为什么仍然写死总数、不改成 ">= 9"：这条用例的意图就是"工具清单被人无意中
-    #   加减时立刻报警"（多一个会改变模型的工具选择，少一个会让模型报"没这个工具"）。
-    #   放宽成范围等于把警报关掉，下次真出问题就没人知道了。
-    assert len(names) == 10, (
-        f"内置工具应该是 10 个（4 个文件工具 + 5 个第 8 轮新工具 + smart_context_cropper），"
-        f"实际 {len(names)}：{names}"
-    )
-    print("✓ 通过: 5 个新工具已登记，共 10 个内置工具")
+    root = setup_workspace()
+    required = ["smart_context_cropper", "todo_write", "task", "cmd_runner",
+                "file_read", "file_write", "file_edit", "file_glob", "file_grep"]
+    with patch.object(skill_manager, "global_skills_dir", return_value=root / "global"), \
+            patch.object(skill_manager, "project_skills_dir", return_value=root / "project"), \
+            patch.object(skill_manager.SkillManager, "_instance", None), \
+            patch.object(ToolManager, "_instance", None), \
+            patch.object(ToolManager, "_initialized", False), \
+            patch.object(ToolManager, "_mcp_client", None), \
+            patch("tools.tool_manager.MCPClient"):
+        manager = ToolManager()
+        assert list(manager.tools) == required, list(manager.tools)
+        write(root, "project/sample/SKILL.md", "---\nname: sample\ndescription: Demo\n---\nHello")
+        skill_manager.SkillManager().reload()
+        ToolManager._instance = None
+        ToolManager._initialized = False
+        manager = ToolManager()
+        assert list(manager.tools) == required[:3] + ["skill"] + required[3:], list(manager.tools)
 
 
 def run_all_tests():
-    """运行所有测试（把上面 16 个用例挨个跑一遍）"""
+    """运行所有测试（把上面的用例挨个跑一遍）"""
     print("开始运行文件工具测试...\n")
 
     # 【第 15.2 轮】这里原来有一段"进门先把 THINKER_ALLOW_OUTSIDE 清掉"的处理。
@@ -477,6 +681,11 @@ def run_all_tests():
         test_grep_basic,
         test_outside_path_allowed,
         test_schemas_and_prompt_consistency,
+        test_failed_save,
+        test_read_coverage,
+        test_preserve_format,
+        test_save_races_and_links,
+        test_partial_write_approval,
         test_tool_manager_registration,
     ]
 

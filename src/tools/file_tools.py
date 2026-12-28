@@ -22,7 +22,7 @@
 #
 # 【一个安全设计】
 #   先读后写：file_write 覆盖已有文件、file_edit 修改文件之前，
-#   必须先用 file_read 读过。而且会比对内容的 SHA1——如果读过之后
+#   必须先用 file_read 读过。而且会比对原始字节的指纹——如果读过之后
 #   文件被别的程序改过，会拒绝修改，让模型重新读一遍。
 #   这样模型就不会拿"记忆里的旧内容"去覆盖磁盘上的新内容。
 #
@@ -36,7 +36,7 @@
 #      （第 15.1 轮的起因就是查简历时它这么干）。对愿意绕的模型，这道门是软的；
 #      对老实守规矩的模型，它只是把简单任务变复杂。
 #   2. 它挡不住真正的风险。file_write 的危险是"覆盖错文件"，
-#      而这个靠"先读后写 + SHA1 校验 + 审批"已经拦住了，跟路径在不在工作区无关。
+#      而这个靠"先读后写 + 原始字节校验 + 审批"已经拦住了，跟路径在不在工作区无关。
 #   3. 它带来了实实在在的误伤：搜一份桌面上的文档、读一个兄弟项目里的配置，
 #      都得先改 .env 再重启，而这本来是 agent 最日常的动作。
 #
@@ -53,11 +53,16 @@ import asyncio  # 【第 15 轮】把阻塞的文件 IO 丢进线程池，多个
 import difflib  # 生成"改前 / 改后"的差异文本（就是 git diff 那种 +/- 格式）
 import fnmatch  # 按 *.py 这种通配符筛文件名
 import glob as globlib  # 按 **/*.py 这种模式找文件；注意别和工具名 file_glob 搞混
-import hashlib  # 算文件内容的 SHA1，用来判断"读过之后文件有没有被改过"
+import hashlib  # 算文件原始字节的指纹，用来判断"读过之后文件有没有被改过"
 import locale  # 读系统默认编码（中文 Windows 上有些老文件是 GBK）
 import os  # 读环境变量、取工作目录、遍历文件夹
 import re  # file_grep 用的正则表达式
+import stat
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path  # 路径对象，处理绝对路径 / 相对路径比字符串方便
+
+from core.limits import MAX_TOOL_OUTPUT_CHARS
 from tools.base_tool import BaseTool  # 导入父类：所有工具都得有 act / json_schema / get_status
 
 
@@ -89,10 +94,22 @@ _IGNORE_DIRS = {
 # 其次 GBK（中文 Windows 上的老文件），最后系统默认编码
 _ENCODINGS = ("utf-8", "gbk", locale.getpreferredencoding(False))
 
-# 记录"本会话读过哪些文件、读的时候内容是什么"
-# 字典：绝对路径字符串 -> 当时内容的 SHA1
-# 为什么要记内容而不只是记路径？见文件头"先读后写"第 2 点
-_read_files = {}
+
+@dataclass(frozen=True)
+class _ReadRecord:
+    digest: bytes
+    encoding: str
+    complete: bool
+
+
+_read_files: dict[str, _ReadRecord] = {}
+
+
+def partial_read_for(path):
+    """只有实际读过、但未完整展示的版本需要额外确认。"""
+    resolved, error = _resolve_path(path)
+    record = None if error else _read_files.get(str(resolved))
+    return record if record and not record.complete else None
 
 
 # -----------------------------------------------------------------------------
@@ -136,61 +153,90 @@ def _resolve_path(raw_path):
 
 
 def _read_text(path: Path):
-    """读取文件内容并解码成文字（2026-11-06 第 8 轮新增）
-
-    返回 (原始字节, 文字, 错误文字)。
-    为什么要自己解码而不用 open(encoding="utf-8")？
-      cmd_runner 第 4 轮踩过这个坑：中文 Windows 上 GBK 文件按 UTF-8 读会直接抛异常，
-      强行 errors="replace" 又会把中文全变成问号。这里按顺序试几种编码。
-    """
+    """保留原字节用于版本校验。无法无损往返时只允许预览。"""
     try:
-        raw = path.read_bytes()  # 先按字节读，解码的事后面再说
-    except Exception as e:
-        return b"", "", f"读取文件失败：{e}"
+        raw = path.read_bytes()
+    except (OSError, ValueError) as e:
+        return b"", "", None, f"读取文件失败：{e}"
 
-    tried = set()  # 记下试过哪些编码，避免重复（列表里可能有重复项）
-    for encoding in _ENCODINGS:
-        if not encoding or encoding.lower() in tried:  # 空值或重复就跳过
-            continue
-        tried.add(encoding.lower())
+    encodings = ("utf-8-sig",) if raw.startswith(b"\xef\xbb\xbf") else _ENCODINGS
+    for encoding in dict.fromkeys(encodings):
         try:
-            return raw, raw.decode(encoding), ""  # 严格解码，成功就直接返回
-        except (UnicodeDecodeError, LookupError):
-            continue  # 这个编码不行，换下一个
-    # 都不行：至少把能认的字符显示出来，别让整个工具挂掉
-    return raw, raw.decode("utf-8", errors="replace"), ""
+            text = raw.decode(encoding)
+            if text.encode(encoding) == raw:
+                return raw, text, encoding, ""
+        except (UnicodeError, LookupError):
+            continue
+    return raw, raw.decode("utf-8", errors="replace"), None, ""
 
 
-def _write_text(path: Path, text: str):
-    """把文字写回文件，且不做任何换行转换（2026-11-06 第 8 轮新增）
+def _digest(raw: bytes) -> bytes:
+    return hashlib.sha256(raw).digest()
 
-    为什么不能直接用 path.write_text(text, encoding="utf-8")？
-      Windows 上 open(..., "w") 默认 newline=None，会把每个 \n 转成 \r\n。
-      而 _read_text 是"读原始字节再解码"，拿到的内容里本来就带着 \r\n，
-      再写回去就变成 \r\r\n（双重回车），文件里凭空多出一堆空行。
-      真机验证里改一个 CRLF 文件，磁盘字节确实从 x\\r\\n 变成了 y\\r\\r\\n。
 
-    newline="" 的意思是"原样写入，别替我转换"。
-    这样写进去的字节和 text.encode("utf-8") 完全一致，
-    _read_files 里记的内容指纹也才能和磁盘对得上。
-    """
-    with path.open("w", encoding="utf-8", newline="") as f:
-        f.write(text)
+def _check_version(path: Path, record: _ReadRecord) -> bytes:
+    raw = path.read_bytes()
+    if _digest(raw) != record.digest:
+        raise ValueError("文件在你读取之后被改动过，已拒绝写入。请用 file_read 重新读取。")
+    return raw
+
+
+def _match_newlines(original: str, replacement: str) -> str:
+    """按原有的单一换行风格写入，混合换行不做全局转换。"""
+    styles = {m.group() for m in re.finditer(r"\r\n|\r|\n", original)}
+    if len(styles) != 1:
+        return replacement
+    return re.sub(r"\r\n|\r|\n", styles.pop(), replacement)
+
+
+def _write_text(path: Path, text: str, expected: _ReadRecord = None, *, edit=False):
+    """编码成功后才建同目录临时文件。失败时不允许回退到截断写。"""
+    encoding = expected.encoding if expected else "utf-8"
+    try:
+        raw = text.encode(encoding)
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"新内容无法用 {encoding} 编码，原文件未改动。") from exc
+
+    # Windows 上必须先关闭临时文件才能替换。新建文件还要防止覆盖并发创建者。
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".thinker-", delete=False) as handle:
+            tmp = Path(handle.name)
+            if handle.write(raw) != len(raw):
+                raise OSError("写入不完整")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        if expected is None:
+            if os.name == "nt":
+                os.rename(tmp, path)  # Windows 的 rename 在目标已存在时失败
+                tmp = None
+            else:
+                os.link(tmp, path)  # POSIX rename 会覆盖并发创建的文件
+        else:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("目标已不再是普通文件，请重新读取。")
+            if info.st_nlink > 1:
+                raise ValueError("目标存在多个硬链接，替换会断开链接，已拒绝写入。")
+            if not info.st_mode & 0o222 or not os.access(path, os.W_OK):
+                raise PermissionError("目标文件只读或没有写权限。")
+            if os.name != "nt":
+                os.chmod(tmp, stat.S_IMODE(info.st_mode))
+            _check_version(path, expected)
+            os.replace(tmp, path)
+            tmp = None
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+    # 只有整体写入才能确定新文件的全部内容。局部修改沿用原读取范围。
+    complete = expected.complete if edit and expected else True
+    _read_files[str(path)] = _ReadRecord(_digest(raw), encoding, complete)
 
 
 def _is_binary(raw: bytes) -> bool:
     """粗略判断是不是二进制文件（前 1024 字节里有 \x00 就当二进制）"""
     return b"\x00" in raw[:1024]
-
-
-def _sha1(text: str) -> str:
-    """算一段文字的 SHA1，用来判断"读完之后文件有没有被改过" """
-    return hashlib.sha1(text.encode("utf-8", errors="replace")).hexdigest()
-
-
-def _remember(path: Path, text: str):
-    """记下"这个文件现在的内容"，供后面的 write / edit 校验"""
-    _read_files[str(path)] = _sha1(text)
 
 
 def _shorten(text: str, limit: int) -> str:
@@ -282,32 +328,44 @@ class FileRead(BaseTool):
         offset = max(0, offset)  # 负数当成 0
         limit = max(1, min(limit, MAX_READ_LINES))  # 夹在 1 到 2000 之间
 
-        raw, text, error = _read_text(resolved)  # 按编码顺序解码
+        raw, text, encoding, error = _read_text(resolved)  # 按编码顺序解码
         if error:  # 读失败了（权限、被占用等）
             return error
         if _is_binary(raw):  # 二进制文件不该按文本读，读出来是一屏乱码
             return f"这是二进制文件，无法按文本读取：{resolved}"
 
-        _remember(resolved, text)  # 记下内容，后面的 file_edit 要用来做"先读后写"校验
-
-        lines = text.splitlines()  # 按行切开（splitlines 自动处理 \r\n 和 \n）
-        total = len(lines)  # 总行数
-        if total == 0:  # 空文件也要给一句明确的话，别让模型以为读取失败
-            return f"文件 {_relative(resolved)} 是空文件（0 行）。"
-        chunk = lines[offset:offset + limit]  # 取本次要显示的这一段
-        if not chunk:  # offset 超出文件长度了
+        lines = text.splitlines()
+        total = len(lines)
+        chunk = lines[offset:offset + limit]
+        if not chunk and (total or offset):
             return (f"文件 {_relative(resolved)} 共 {total} 行，"
                     f"从第 {offset} 行开始没有内容。请把 offset 调小，或用 file_read 从头读。")
 
-        numbered = []  # 攒带行号的输出
-        for index, line in enumerate(chunk):
-            line_number = offset + index + 1  # 行号从 1 开始（和 cat -n 一致）
-            numbered.append(f"{line_number:>6}\t{_shorten(line, MAX_LINE_CHARS)}")
+        if total == 0:
+            output = f"文件 {_relative(resolved)} 是空文件（0 行）。"
+        else:
+            numbered = [
+                f"{index:>6}\t{_shorten(line, MAX_LINE_CHARS)}"
+                for index, line in enumerate(chunk, start=offset + 1)
+            ]
+            output = ("\n".join(numbered)
+                      + f"\n\n（文件 {_relative(resolved)} 共 {total} 行，本次显示第 {offset + 1}-{offset + len(chunk)} 行。"
+                      + "如需更多内容，请调整 offset / limit 分段读取。）")
 
-        end_line = offset + len(chunk)  # 本次显示的最后一行行号
-        return ("\n".join(numbered)
-                + f"\n\n（文件 {_relative(resolved)} 共 {total} 行，本次显示第 {offset + 1}-{end_line} 行。"
-                + "如需更多内容，请调整 offset / limit 分段读取。）")
+        if encoding is None:
+            return "警告：有损解码，只能预览。请确认编码后再修改。\n" + output
+
+        # 即使所有行都已返回，长行截断或回执外置仍会让模型漏看正文。
+        complete = (len(chunk) == total and len(output) <= MAX_TOOL_OUTPUT_CHARS
+                    and all(len(line) <= MAX_LINE_CHARS for line in chunk))
+        digest = _digest(raw)
+        previous = _read_files.get(str(resolved))
+        if previous and previous.digest == digest and previous.complete:
+            return output
+        _read_files[str(resolved)] = _ReadRecord(digest, encoding, complete)
+        if not complete:
+            return "仅展示了部分内容，整体覆盖需要额外确认。\n" + output
+        return output
 
     def json_schema(self):
         return {
@@ -360,6 +418,10 @@ class FileRead(BaseTool):
 # 三、file_write：新建 / 覆盖整个文件
 # -----------------------------------------------------------------------------
 
+class FileSaveFailure(str):
+    """保留工具直接调用的文本回执，同时让会话跳过成功后的 Hook。"""
+
+
 class FileWrite(BaseTool):
     """把一段完整内容写进文件（新建或整体覆盖）"""
 
@@ -370,44 +432,40 @@ class FileWrite(BaseTool):
     def get_tool_name():
         return "file_write"  # 在模型眼里的名字
 
-    async def act(self, path="", content="", need_user_approve=True):
+    async def act(self, path="", content="", need_user_approve=True, *, _approved_read=None):
         resolved, error = _resolve_path(path)  # 路径校验
         if error:
-            return error
+            return FileSaveFailure(error)
         if not isinstance(content, str):  # 模型有时会把内容包成对象或数组
-            return f"参数类型错误：content 应该是字符串，实际是 {type(content).__name__}。"
+            return FileSaveFailure(f"参数类型错误：content 应该是字符串，实际是 {type(content).__name__}。")
 
         if not resolved.parent.exists():  # 父目录不存在就别硬造（工具说明书里也要求先确认）
-            return (f"父目录不存在：{resolved.parent}。"
-                    "请先用 cmd_runner 确认或创建目录，再写文件。")
+            return FileSaveFailure(f"父目录不存在：{resolved.parent}。请先确认或创建目录，再写文件。")
         if not resolved.parent.is_dir():
-            return f"父路径不是目录：{resolved.parent}"
+            return FileSaveFailure(f"父路径不是目录：{resolved.parent}")
 
-        if resolved.exists():  # 覆盖已有文件，属于有风险的操作
-            if not resolved.is_file():
-                return f"目标不是普通文件，无法覆盖：{resolved}"
-            if str(resolved) not in _read_files:  # 没读过就想覆盖
-                return ("覆盖已有文件之前，必须先用 file_read 读过它。"
-                        f"请先读：{_relative(resolved)}。"
-                        "如果只想改其中一小段，请改用 file_edit。")
-            _, current, read_error = _read_text(resolved)  # 再读一次，看有没有被别的程序改过
-            if read_error:
-                return read_error
-            if _sha1(current) != _read_files[str(resolved)]:  # 内容变了
-                return ("文件在你读取之后被改动过，为防覆盖新内容已拒绝写入。"
-                        "请用 file_read 重新读一遍再写。")
-
+        record = _read_files.get(str(resolved))
+        if _approved_read is not None and _approved_read is not record:
+            return FileSaveFailure("确认期间文件路径或读取版本已改变，已拒绝写入。请重新读取。")
         try:
-            # 统一按 UTF-8 写。项目里的源码本来就是 UTF-8（含中文注释），
-            # 固定一种编码比"猜着写"更不容易把文件写坏。
-            # _write_text 会关掉 Windows 的换行转换，见它的说明
-            _write_text(resolved, content)
-        except Exception as e:
-            return f"写入文件失败：{e}"
+            if resolved.exists():
+                if not resolved.is_file():
+                    return FileSaveFailure(f"目标不是普通文件，无法覆盖：{resolved}")
+                if record is None:
+                    return FileSaveFailure("覆盖已有文件之前，必须先用 file_read 读过它。")
+                if not record.complete and _approved_read is None:
+                    return FileSaveFailure("只读取了部分内容，整体覆盖需要用户额外确认。局部修改请用 file_edit。")
+                original = _check_version(resolved, record).decode(record.encoding)
+                content = _match_newlines(original, content)
+            elif record is not None:
+                return FileSaveFailure("已读文件被移除，已拒绝重新创建。请确认路径。")
 
-        _remember(resolved, content)  # 内容是我们刚写进去的，直接记下来，不必再读一遍
-        line_count = len(content.splitlines())  # 给模型一个简短的回执
-        return f"已写入 {_relative(resolved)}（{line_count} 行，{len(content)} 个字符，UTF-8）。"
+            _write_text(resolved, content, record)
+        except (OSError, ValueError) as e:
+            return FileSaveFailure(f"写入文件失败：{e}")
+
+        encoding = record.encoding if record else "utf-8"
+        return f"已写入 {_relative(resolved)}（{len(content.splitlines())} 行，{len(content)} 个字符，{encoding}）。"
 
     def json_schema(self):
         return {
@@ -446,7 +504,7 @@ class FileWrite(BaseTool):
 - 父目录必须已经存在；不存在时会拒绝写入并提示你先确认目录。
 - 覆盖已有文件之前必须先用 file_read 读过它，否则会拒绝。
 - 如果读完之后文件被别的程序改过，也会拒绝写入，需要重新读一遍。
-- 内容统一按 UTF-8 写入。
+- 新建使用 UTF-8，覆盖保留原编码和单一换行风格。只读过部分内容时还需用户额外确认。
 - 路径可以是相对工作区的写法，也可以直接给绝对路径。
         """.strip()
 
@@ -469,49 +527,38 @@ class FileEdit(BaseTool):
                   need_user_approve=True):
         resolved, error = _resolve_path(path)  # 路径校验
         if error:
-            return error
+            return FileSaveFailure(error)
         if not isinstance(old_string, str) or not isinstance(new_string, str):
-            return "参数类型错误：old_string 和 new_string 都必须是字符串。"
+            return FileSaveFailure("参数类型错误：old_string 和 new_string 都必须是字符串。")
         if not old_string:  # 空串会匹配到所有位置，没有任何意义
-            return "old_string 不能为空：请写出要被替换的那段原文。"
+            return FileSaveFailure("old_string 不能为空：请写出要被替换的那段原文。")
         if old_string == new_string:  # 没变化，白写一次还浪费一次确认
-            return "old_string 和 new_string 完全一样，不需要修改。"
+            return FileSaveFailure("old_string 和 new_string 完全一样，不需要修改。")
 
         if not resolved.exists() or not resolved.is_file():
-            return f"文件不存在或不是普通文件：{resolved}。请先用 file_read 确认路径。"
+            return FileSaveFailure(f"文件不存在或不是普通文件：{resolved}。请先用 file_read 确认路径。")
 
-        if str(resolved) not in _read_files:  # 门禁一：必须先读
-            return ("修改文件之前，必须先用 file_read 读过它。"
-                    f"请先读：{_relative(resolved)}。")
+        record = _read_files.get(str(resolved))
+        if record is None:
+            return FileSaveFailure(f"修改文件之前，必须先用 file_read 读过它。请先读：{_relative(resolved)}。")
+        try:
+            text = _check_version(resolved, record).decode(record.encoding)
+        except (OSError, ValueError) as e:
+            return FileSaveFailure(f"修改文件失败：{e}")
 
-        _, text, read_error = _read_text(resolved)  # 重新读磁盘上的最新内容
-        if read_error:
-            return read_error
-        if _sha1(text) != _read_files[str(resolved)]:  # 门禁二：读过之后没被改过
-            return ("文件在你读取之后被改动过，为防覆盖新内容已拒绝修改。"
-                    "请用 file_read 重新读一遍，再重新组织 old_string。")
-
-        # 【2026-11-06 第 8 轮】换行适配：
-        #   模型从 file_read 输出里抄来的 old_string 用的是 \n，
-        #   但 Windows 上的文件很可能是 \r\n，直接匹配会一处都找不到。
-        #   先按原文找；找不到就把两边的 \n 都换成 \r\n 再试一次。
-        #   替换时也用同一套换行，免得改完文件里混着两种换行符。
-        actual_old = old_string  # 真正拿去匹配的原文
-        actual_new = new_string  # 真正写进去的新内容
-        count = text.count(actual_old)  # 数一数这段原文出现了几次
-        if count == 0 and "\n" in old_string:  # 可能是换行风格不一致
-            crlf_old = old_string.replace("\n", "\r\n")
-            if text.count(crlf_old) > 0:  # CRLF 版本能匹配上
-                actual_old = crlf_old
-                actual_new = new_string.replace("\n", "\r\n")
-                count = text.count(actual_old)
+        actual_old = old_string if old_string in text else _match_newlines(text, old_string)
+        actual_new = _match_newlines(text, new_string)
+        count = text.count(actual_old)
         if count == 0:
-            return ("文件里没有找到 old_string 这段原文。"
-                    "常见原因：空格/缩进/换行不一致，或者文件被改过。"
-                    "请用 file_read 重新确认，注意行号输出里的制表符不属于文件内容。")
-        if count > 1 and not replace_all:  # 不唯一就别乱改，让模型补上下文
-            return (f"old_string 在文件里出现了 {count} 次，无法判断要改哪一处。"
-                    "请把上下文写长一点使它唯一，或者确认确实要全部替换时设 replace_all=true。")
+            return FileSaveFailure(
+                "文件里没有找到 old_string 这段原文。常见原因：空格/缩进/换行不一致，或者文件被改过。"
+                "请用 file_read 重新确认，注意行号输出里的制表符不属于文件内容。"
+            )
+        if count > 1 and not replace_all:
+            return FileSaveFailure(
+                f"old_string 在文件里出现了 {count} 次，无法判断要改哪一处。"
+                "请把上下文写长一点使它唯一，或者确认确实要全部替换时设 replace_all=true。"
+            )
 
         if replace_all:  # 明确要求全替换：不限制次数
             new_text = text.replace(actual_old, actual_new)
@@ -520,11 +567,9 @@ class FileEdit(BaseTool):
         # replace 的第三个参数是"最多替换几次"，不传就是全部替换
 
         try:
-            _write_text(resolved, new_text)  # 关掉换行转换，见 _write_text 的说明
-        except Exception as e:
-            return f"写入修改失败：{e}"
-
-        _remember(resolved, new_text)  # 更新指纹，后续还能继续 edit
+            _write_text(resolved, new_text, record, edit=True)
+        except (OSError, ValueError) as e:
+            return FileSaveFailure(f"写入修改失败：{e}")
 
         # 生成 unified diff：让模型和用户都能一眼看出改了哪几行
         diff = "".join(difflib.unified_diff(
@@ -537,7 +582,7 @@ class FileEdit(BaseTool):
         if len(diff) > MAX_DIFF_CHARS:  # diff 太长就截断，别把上下文吃满
             diff = diff[:MAX_DIFF_CHARS] + f"\n…[差异过长，已截断 {len(diff) - MAX_DIFF_CHARS} 个字符]"
         replaced = count if replace_all else 1
-        return f"已修改 {_relative(resolved)}（替换 {replaced} 处）。改动如下：\n{diff}"
+        return f"已修改 {_relative(resolved)}（替换 {replaced} 处，{record.encoding}）。改动如下：\n{diff}"
 
     def json_schema(self):
         return {
@@ -785,7 +830,7 @@ class FileGrep(BaseTool):
                 # 防止"传了绝对路径的 include"把工作区外的文件也扫进来。边界取消后删掉。
                 # 上面的两处跳过（超大文件、stat 失败）是在保结果质量和防崩，别一起删了。
 
-                raw, text, error = _read_text(file_path)  # 读文件并解码
+                raw, text, _, error = _read_text(file_path)  # 读文件并解码
                 if error or _is_binary(raw):  # 读不了或二进制文件，跳过
                     continue
                 scanned += 1

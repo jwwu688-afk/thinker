@@ -47,6 +47,7 @@ from core.prompt.prompt_manager import PromptManager  # 导入提示词管理器
 from core.prompt.reminder import get_reminder  # 导入函数：生成一段"提醒模型去看 todo"的文字
 from core.session import SessionStore, load_messages_for_resume  # 【第 13 轮】会话持久化
 from core.stream_pump import StreamInterrupted, iter_stream_with_esc  # 【第 18.7 轮】Esc 在等待首字节时也能打断
+from tools.file_tools import FileSaveFailure, partial_read_for
 from tools.tool_manager import ToolManager  # 导入工具管理器：负责注册工具、执行工具
 from ui.esc_watcher import EscWatcher  # 【第 13 轮】Esc 打断
 from ui.ui_manager import UIManager  # 导入界面管理器：负责显示和要输入
@@ -2014,13 +2015,34 @@ class Conversation:
         if show_header:  # 没画过才画，避免同一个调用出现两行头
             self._ui_manager.show_preparing_tool(tool_call.function.name, tool_args)  # 显示"准备调用 xx 工具"
 
-        try:  # 试：执行工具
-            tool_response = await self._tool_manager.run_tool(tool_call.function.name, **tool_args)
-            # 让工具管理器去执行。**tool_args 是把字典拆成一个个参数传进去
+        execution_args = tool_args
+        if tool_call.function.name == "file_write":
+            # 确认只绑定本次调用读到的版本。模型参数不能替代用户确认，
+            # 内部凭据也不能传入历史、界面或 PostToolUse。
+            tool_args.pop("_approved_read", None)
+            partial = partial_read_for(tool_args.get("path"))
+            if partial is not None:
+                self._ui_manager.print_warning(
+                    f"只看过 {tool_args['path']} 的部分内容，整体覆盖会替换未展示的内容。"
+                    "回车默认拒绝，确认覆盖请输入 y。"
+                )
+                approved, reason = await self._ui_manager.wait_for_user_approval(default_yes=False)
+                if not approved:
+                    self._ui_manager.show_tool_denied(reason)
+                    self._add_tool_response(tool_call, f"用户拒绝覆盖未完整读取的文件。{reason}", is_last_tool)
+                    return
+                execution_args = dict(tool_args, _approved_read=partial)
+
+        try:
+            tool_response = await self._tool_manager.run_tool(tool_call.function.name, **execution_args)
         except Exception as e:  # 如果工具执行时抛错（第 14.2 轮起会真的抛上来）
             # 关键设计：工具失败不是"程序崩了"，而是"给模型一条失败消息"，
             # 让模型自己看到错误、自己想办法补救。这是 agent 能自我纠错的核心。
             self._finish_tool_call(tool_call, tool_args, e, is_last_tool, error=True)
+            return
+
+        if isinstance(tool_response, FileSaveFailure):
+            self._finish_tool_call(tool_call, tool_args, tool_response, is_last_tool, error=True)
             return
 
         # 【第 32 轮】PostToolUse：成功之后、写回之前跑。
