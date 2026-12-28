@@ -1539,6 +1539,24 @@ def _apply_model_switch(conversation, name: str) -> None:
         state = "开启" if api.prompt_cache_enabled else "关闭"
         ui.print_warning(f"提示词缓存标记已{state}（按新模型的接口类型重算）。")
 
+    # 【2026-12-26 第 37 轮】切换模型后同步上下文窗口：
+    #   不同模型的窗口可能差好几倍（200k vs 64k）。不跟着换的话，
+    #   "占用百分比"还按旧窗口算，压缩阈值会偏晚，切到小窗口模型后直接 400。
+    #   自动模式下按新模型重算；若用户显式配了 MODEL_MAX_TOKENS，则保持显式值并说明。
+    history = getattr(conversation, "_history_manager", None)
+    if history is not None and hasattr(history, "update_window_for_model"):
+        old_window, new_window, is_auto = history.update_window_for_model(name)
+        if is_auto:
+            if new_window != old_window:
+                ui.print_info(
+                    f"上下文窗口已按新模型调整：{old_window:,} → {new_window:,} token（压缩阈值同步更新）。"
+                )
+        else:
+            ui.print_info(
+                f"上下文窗口被显式配置固定为 {old_window:,} token，未随模型变化；"
+                "去掉 MODEL_MAX_TOKENS 可自动适配。"
+            )
+
     # 下面两句是"换模型之后会发生什么"的预告，各解决一个具体的困惑：
     #   1. 上下文还在不在 —— 在，不用重开，这是最常被问的；
     #   2. 下一轮为什么贵了一下 —— 不同模型的缓存不通用，前缀要重新建。

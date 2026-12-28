@@ -23,11 +23,14 @@ Conversation management with refactored UI components and history manager integr
 import asyncio  # 【2026-11-06 第 2 轮新增】摘要生成要把同步的接口调用丢到线程池，需要用到它
 import json  # json 库：把模型给的"参数字符串"解析成真正的 Python 字典
 import os  # 【第 13 轮】取当前目录，写进会话文件的 header
+import sys  # 【第 37 轮】外置工具输出失败时把告警打到 stderr
 import traceback  # traceback 库：程序出错时，用它把"出错的完整现场"打印出来，方便排查
 from core.api_client import APIClient, ThinkingChunk, ToolCallChunk  # 导入 API 客户端：真正发请求给大模型的家伙；后两个是"模型还在动"的心跳
 from core.commands import REGISTRY, handle_command, is_command  # 【第 14 轮】斜杠命令：在消息进历史之前截下来；【第 16 轮】REGISTRY 供 Tab 补全
 from core.hooks import HookBlocked, HookRunner  # 【第 32 轮】生命周期 hook（SessionStart / PreToolUse / PostToolUse / SessionEnd）
 from core.limits import MAX_TOOL_OUTPUT_CHARS  # 【第 9 轮】输出上限统一到一处，不再各处各写一个数
+from core.message_repair import repair_dangling_tool_calls  # 【第 37 轮】发请求前兜底补齐悬空工具调用
+from core.tool_output_store import save_tool_output, session_key_from_store  # 【第 37 轮】长工具输出落盘，留路径给模型回读
 # 【2026-11-12 第 33 轮】工作模式：四档定义、循环切换、给模型看的提示文案。
 #   注意这里只 import 纯数据和纯函数，模式状态本身存在 Conversation 实例上——
 #   状态必须跟着会话走，放模块级全局会让子 agent 和 /resume 串味。
@@ -323,6 +326,11 @@ class Conversation:
             self._api_client = APIClient()  # 建 API 客户端（它会读 .env 里的配置）
             self._ui_manager = UIManager()  # 建界面管理器
             self._history_manager = HistoryManager()  # 建历史管理器
+            # 【2026-12-26 第 37 轮】让历史管理器的窗口和当前主模型对齐：
+            #   HistoryManager 初始化时自己会按 OPENAI_MODEL 解析；这里再同步一次，
+            #   是为了处理"单例更早被别人以旧环境初始化过"的边界（测试/嵌入场景），
+            #   且只有自动模式才会真的改窗口（显式 MODEL_MAX_TOKENS 不受影响）。
+            self._history_manager.update_window_for_model(getattr(self._api_client, "model", ""))
             # 【2026-11-06 第 2 轮优化】把"摘要生成器"交给历史管理器：
             #   以后上下文太长需要压缩时，它会先调这个方法把旧对话总结成摘要，
             #   而不是直接把旧消息删掉（那样模型会真的忘事）。
@@ -1427,6 +1435,10 @@ class Conversation:
     def _get_messages_with_cache_mark(self):
         """给消息打"提示词缓存"断点（2026-11-06 第 6 轮重写）
 
+        【第 37 轮补充】这里也顺手调用 repair_dangling_tool_calls：
+          它是"发请求前的最后一道闸"，不管历史是从磁盘恢复还是在内存里
+          被中途打断，只要存在悬空 tool_call，都会在副本里补上合成回执。
+
         原来的写法有两个问题：
           1. 不管什么接口都往消息里塞 cache_control。这是 Anthropic 的私有字段，
              发给 OpenAI 官方接口会直接报 400（Unrecognized request argument）。
@@ -1448,6 +1460,11 @@ class Conversation:
             messages = self._history_manager.get_projection()
         else:
             messages = self._history_manager.get_current_messages()  # 取出全部消息（是一份副本，随便改）
+        # 【2026-12-26 第 37 轮】发请求前兜底补齐悬空 tool_call：
+        #   恢复场景已在 load_messages_for_resume 里修过；这里再兜一次，是为了覆盖
+        #   "运行中工具执行被打断、但 assistant(tool_calls) 已进了内存历史"的情况。
+        #   get_current_messages/get_projection 返回的都是副本，在这里修不会改坏存储。
+        messages = repair_dangling_tool_calls(messages)
         if not messages:  # 空列表没什么好标的
             return messages
         if not self._api_client.prompt_cache_enabled:  # 当前接口不支持缓存
@@ -2022,7 +2039,7 @@ class Conversation:
           界面上的截断只影响"你看到什么"，模型收到的还是全文。
           一条 `dir /s` 或 `npm install` 的输出动辄几万字，直接吃满上下文。
         """
-        tool_content = [{"type": "text", "text": self._truncate_tool_output(content)}]  # 包成标准的"内容块"（已截断）
+        tool_content = [{"type": "text", "text": self._externalize_tool_output(content, tool_call)}]  # 包成标准的"内容块"（长输出先落盘，见方法注释）
 
         # Add reminder after the last tool call in each iteration
         if is_last_tool:  # 只有最后一个工具结果后面才加提醒
@@ -2040,6 +2057,55 @@ class Conversation:
         }
         self.add_message(tool_message)  # 存进历史
 
+    def _externalize_tool_output(self, content, tool_call) -> str:
+        """把过长的工具输出落盘，返回"预览 + 文件路径"（2026-12-26 第 37 轮新增）
+
+        参数：
+          content  ：工具返回的原始结果（通常 str，也可能被转成 str）。
+          tool_call：本次调用对象，用来拿 id 命名落盘文件。
+        返回：
+          不超过上限的原文；超限时返回「头 + 尾 + 省略说明 + 落盘路径」。
+
+        为什么要落盘（而不是继续用 _truncate_tool_output 丢掉中间）：
+          旧逻辑把中间整段永久丢掉，模型想查中间某条日志只能重新执行命令；
+          如果命令有副作用或很慢，代价很大。现在完整原文写到
+          ~/.thinker/tool-results/<会话id>/<调用id>.txt，模型需要时用
+          file_read（支持 offset / limit）就能取回；不需要新工具、也不加依赖。
+
+        为什么写盘失败要退回旧截断而不是抛异常：
+          工具调用结果必须写回历史，否则 assistant(tool_calls) 和 tool 结果
+          配不上对，下一次请求直接 400。外置只是"锦上添花"的便利，
+          不能因为磁盘满/权限问题把整轮对话弄崩；因此失败时打印告警后用旧的
+          截断文本继续（信息少了点，但对话能用）。
+        """
+        text = content if isinstance(content, str) else str(content)  # 和旧函数保持同样的文本化口径
+        if len(text) <= MAX_TOOL_OUTPUT_CHARS:  # 没超限，原样返回——短输出不需要落盘
+            return text
+
+        call_id = (
+            tool_call.get("id") if isinstance(tool_call, dict) else getattr(tool_call, "id", "")
+        ) or "call"
+        session_key = session_key_from_store(getattr(self, "_session", None))
+        try:
+            path = save_tool_output(text, session_key, str(call_id))
+        except Exception as exc:  # 磁盘满/目录只读/权限等：告警后退回旧截断，绝不打断对话
+            print(
+                f"[工具输出外置] 完整输出保存失败（{type(exc).__name__}: {exc}），已退回截断版。",
+                file=sys.stderr,
+            )
+            return self._truncate_tool_output(text)
+
+        head_length = int(MAX_TOOL_OUTPUT_CHARS * 0.7)  # 开头保留 70%（通常能看出命令在干什么）
+        tail_length = MAX_TOOL_OUTPUT_CHARS - head_length  # 结尾保留 30%（通常是最终结果/报错）
+        omitted = len(text) - MAX_TOOL_OUTPUT_CHARS  # 中间被 preview 跳过的字符数
+        return (
+            text[:head_length]
+            + f"\n\n... [输出过长，中间省略了 {omitted} 个字符。完整输出已保存到：{path}（共 {len(text)} 字符）。"
+            + "如需查看中间内容：用 file_read 的 offset / limit 分段读取该文件；"
+            + "查命令输出也可以把命令写得越窄越好（例如加 include 过滤、或用 file_grep 精确定位）。] ...\n\n"
+            + text[-tail_length:]
+        )
+
     def _truncate_tool_output(self, content) -> str:
         """把过长的工具输出掐头去尾（2026-11-06 第 6 轮新增，第 9 轮改了提示语）
 
@@ -2047,6 +2113,12 @@ class Conversation:
         为什么留头尾？
           开头通常是"命令在干什么、有没有报错"，结尾通常是"最终结果"，
           中间的大段重复日志恰恰是最没用的部分。
+
+        【2026-12-26 第 37 轮】现在这是**降级路径**：
+          正常工具结果走 `_externalize_tool_output`（先落盘、留路径）；
+          只有磁盘写失败/裸对象没有会话时才退回这里。
+          保留原函数和原提示语，是为了不破坏既有调用方/测试对"纯截断"的预期；
+          两者共用同一套头尾比例，保证兜底时行为一致。
         为什么要在说明里教它怎么取全文？
           否则模型以为数据只有这么多，会基于残缺信息做判断。
 

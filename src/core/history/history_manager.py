@@ -18,11 +18,12 @@ from abc import ABC, abstractmethod  # 导入"抽象基类"工具：用来定义
 import copy  # copy 库：用来做"深拷贝"，复制一份互不影响的数据
 from dataclasses import dataclass  # dataclass 装饰器：让"只装数据的类"写起来更省事
 import os  # os 库：读环境变量
-from typing import Any  # 【第 9 轮】类型标注：原来自定义函数写成 -> any（内置函数 any），是错的
+from typing import Any, Optional, Tuple  # 【第 9 轮】类型标注：原来自定义函数写成 -> any（内置函数 any），是错的
 from dotenv import load_dotenv  # 导入用于读取 .env 文件的函数
 from ui.ui_manager import UIManager  # 导入界面管理器：压缩时要给用户提示一句
 from enum import Enum  # Enum 用来做"枚举"：一组固定的选项，防止写错
 from core.limits import MICROCOMPACT_TOOL_OUTPUT_CHARS  # 【2026-11-09 第 3 批】L3 二次瘦身目标字符数
+from core.model_window import resolve_window_size  # 【2026-12-26 第 37 轮】按模型名解析上下文窗口
 
 # Load environment variables
 load_dotenv()  # 把 .env 里的配置读进环境变量
@@ -374,19 +375,46 @@ class HistoryManager(BaseHistoryManager):
     _instance = None  # 单例：唯一实例
     _initialized = False  # 是否已初始化
 
-    def __new__(cls, model_max_tokens: int = 200, compress_threshold: float = 0.8):
-        # 参数里的 = 200 和 = 0.8 是默认值，不传就用它们
+    def __new__(cls, model_max_tokens: Optional[int] = None, compress_threshold: float = 0.8):
+        # 参数里的 None / 0.8 是默认值，不传就用它们
+        # 【第 37 轮】model_max_tokens 默认从 int 改成 None：
+        #   为了区分"调用方显式指定了 100k"（测试/手动覆盖）和"没传、应该按模型名解析"。
+        #   如果默认还写 200，就没法知道 200 是用户要固定 200k 还是只是老默认。
         if cls._instance is None:  # 没造过就造
             cls._instance = super().__new__(cls)
         return cls._instance  # 造过就返回旧的
 
-    def __init__(self, model_max_tokens: int = 200, compress_threshold: float = 0.8):
+    def __init__(self, model_max_tokens: Optional[int] = None, compress_threshold: float = 0.8):
         if not self._initialized:  # 只初始化一次
             super().__init__()  # 先调用父类的初始化（建那本书和用量记录）
             self._ui_manager = UIManager()  # 拿一个界面管理器，压缩时要提示用户
-            self._model_max_tokens = int(os.getenv("MODEL_MAX_TOKENS", model_max_tokens)) * 1024
-            # 从 .env 读 MODEL_MAX_TOKENS，单位是"k"（千），所以要乘 1024 换成实际数字
-            # 比如配置里写 200，算出来就是 204800，表示模型一次最多能读约 20 万字
+            # 【2026-12-26 第 37 轮】上下文窗口按三层优先级决定：
+            #   1. 环境变量 MODEL_MAX_TOKENS（单位 k）显式配置 → 固定用它的值；
+            #   2. 构造参数 model_max_tokens 显式传入（测试/手动指定）→ 用它；
+            #   3. 都没给 → 按 OPENAI_MODEL 的模型名自动解析（core/model_window.py）。
+            #   只有第 3 种是"自动模式"，/model 切换模型时会跟着重算窗口；
+            #   前两种是用户明确要固定窗口，切模型时不能偷偷改掉。
+            self._window_auto = False  # 默认非自动，下面按分支打开
+            env_window = (os.getenv("MODEL_MAX_TOKENS") or "").strip()
+            env_value = None
+            if env_window:
+                try:
+                    env_value = int(env_window)  # 单位是 k（千）
+                except ValueError:
+                    env_value = None  # 填错（比如 "200k"）当没配，走自动解析，避免启动崩溃
+            if env_value is not None and env_value > 0:
+                self._model_max_tokens = env_value * 1024
+                # 从 .env 读 MODEL_MAX_TOKENS，单位是"k"（千），所以要乘 1024 换成实际数字
+                # 比如配置里写 200，算出来就是 204800，表示模型一次最多能读约 20 万字
+            elif model_max_tokens is not None:
+                self._model_max_tokens = int(model_max_tokens) * 1024
+                # 显式传入保持旧语义：单位仍是 k。测试里大量 HistoryManager(model_max_tokens=100)
+                # 依赖这个换算；改成 token 会让所有旧用例阈值放大 1024 倍。
+            else:
+                # 自动模式：当前模型名来自环境（APIClient 启动时读的也是 OPENAI_MODEL）。
+                #   如果之后 /model 切换，Conversation 会调 update_window_for_model 重算。
+                self._window_auto = True
+                self._model_max_tokens = resolve_window_size(os.getenv("OPENAI_MODEL", ""))
             self._compress_threshold = float(os.getenv("COMPRESS_THRESHOLD", compress_threshold))
             # 压缩阈值：用到 80%（0.8）就开始压缩，留点余量免得撞上限
             self._summarizer = None
@@ -434,6 +462,30 @@ class HistoryManager(BaseHistoryManager):
         由 Conversation 在启动时注入；不注入则压缩时直接丢弃旧消息。
         """
         self._summarizer = summarizer
+
+    def update_window_for_model(self, model_name: str) -> Tuple[int, int, bool]:
+        """按新模型名重算上下文窗口（2026-12-26 第 37 轮新增）
+
+        谁在调：Conversation 初始化（与 APIClient 当前模型对齐）和 /model 切换成功后。
+        返回：(旧窗口 token, 新窗口 token, 是否处于自动模式)
+
+        为什么非自动模式时不改：
+          用户显式写了 MODEL_MAX_TOKENS，或者构造时显式传了 model_max_tokens，
+          意思是"不管什么模型都按这个窗口算"（例如私有部署窗口特殊）。
+          切模型时偷偷改掉会让用户的显式配置失效，也很难解释。
+          调用方根据第三个返回值可以给出「窗口被固定，未随模型变化」的提示。
+
+        边界：模型名不在表里 → resolve_window_size 返回默认 200*1024；
+             只改 _model_max_tokens，不会顺带清历史、不会触发压缩，
+             下一轮请求前 auto_messages_compression() 会按新比例自然判断。
+        """
+        old_window = self._model_max_tokens  # 先记下旧值，供调用方做前后对比
+        if not getattr(self, "_window_auto", False):  # 显式固定模式：不跟随
+            return old_window, old_window, False
+
+        new_window = resolve_window_size(model_name)
+        self._model_max_tokens = new_window  # 百分比计算都实时读它，改完立即生效
+        return old_window, new_window, True
 
     def set_compaction_writer(self, writer):
         """注入「压缩落盘」回调（2026-11-13 第 34 轮新增）

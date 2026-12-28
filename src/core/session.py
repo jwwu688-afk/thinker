@@ -54,6 +54,12 @@ from datetime import datetime  # 生成可读的会话 id（年月日-时分秒�
 from pathlib import Path  # 路径操作
 from typing import Dict, List, Optional, Tuple  # 类型标注（兼容 Python 3.8，不能用 list[str] 写法）
 
+# 【2026-12-26 第 37 轮】恢复时补齐"有工具请求、没工具结果"的悬空调用。
+#   为什么在 session.py 里 import 而不是在 Conversation 里修：
+#     load_messages_for_resume 是所有恢复路径（--continue、/resume）的必经出口，
+#     在这里修一次，调用方不用各自记得再修；请求前还会再兜一次（防运行中中断）。
+from core.message_repair import repair_dangling_tool_calls
+
 # =============================================================================
 # 一、常量
 # =============================================================================
@@ -831,6 +837,11 @@ def load_messages_for_resume(path, keep_system: bool = False) -> List[dict]:
       那不是"现在做一次压缩"，而是"把上次已经压过的结果还原出来"——
       和"忠实还原"是同一件事，只是还原的是压缩后的那份视图。
       不做的话，resume 每次都退回压缩前，于是每次都重压、每次都花钱。
+
+    【2026-12-26 第 37 轮】返回前还会调用 repair_dangling_tool_calls：
+      工具执行中进程被杀时，文件里会留下只有 assistant(tool_calls)、没有
+      tool 结果的消息。这里补合成回执，避免恢复后第一次请求直接 400。
+      keep_system=True 的排查模式**不修**：那时要看的正是原始现场。
     """
     messages, _header, compaction = _read_session(path)
 
@@ -841,14 +852,19 @@ def load_messages_for_resume(path, keep_system: bool = False) -> List[dict]:
     # 【2026-11-13 第 34 轮】有压缩记录就先重建"压缩后的视图"。
     #   不重建的话，resume 拿回的是压缩前的完整历史，账本一估就超标，
     #   于是每次 resume 都要重新压一次、重新花一次钱。
+    # 【2026-12-26 第 37 轮】恢复前补悬空工具调用（见 _read_session 之后的修复）：
+    #   进程在工具执行中被杀时，文件里可能只有 assistant(tool_calls) 没有 tool 结果。
+    #   不补的话恢复后第一次请求就被接口 400 拒掉。这里按"取到的最终消息"补，
+    #   所以无论有没有压缩记录都会经过这一道。
     if compaction:
         rebuilt = _apply_compaction(messages, compaction)
         if rebuilt is not None:
-            return rebuilt
+            return repair_dangling_tool_calls(rebuilt)
 
-    return [m for m in messages if m.get("role") != "system"]
+    restored = [m for m in messages if m.get("role") != "system"]
     # 用列表推导而不是在 load 里跳过：load 保持"忠实读取"的职责，
     # 筛不筛由调用方决定
+    return repair_dangling_tool_calls(restored)
 
 
 def inspect_session(path) -> dict:
