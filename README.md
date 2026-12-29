@@ -86,7 +86,7 @@ Thinker 跑在终端里，能读代码、改文件、执行命令、自己决定
 | **随时打断** | Esc 打断当前生成，不用杀进程 |
 | **斜杠命令** | 12 条本地命令（`/cost` `/memory` `/resume` `/mode` …），不发给模型、不占上下文、不计费；技能不占名额 |
 | **Tab 补全** | 输入 `/` 后按 Tab 补全命令名 |
-| **只读并发** | 连续多个只读工具调用自动 `gather` 并发（文件 IO 已真正丢进线程池） |
+| **只读并发** | 连续的文件读取、文件查找和内容搜索可并发，按请求顺序写回结果 |
 | **成本可见** | `/cost` 看累计花费、token、缓存命中率、上下文占用 |
 
 ---
@@ -245,16 +245,18 @@ thinker
 
 ```
 ① 命中危险规则（22 条正则）  → 必须问，且回车默认 = 拒绝（模型写 false 也不管用）
-② 只读工具 / 白名单命令       → 不问，直接执行
+② 低风险工具 / 白名单命令       → 不问，直接执行
 ③ 其余一切                   → 必须问
 ```
 
-- **只读工具**：`file_read` `file_glob` `file_grep` `todo_write`
+- **默认免审批的工具**包括 `file_read`、`file_glob`、`file_grep`、`skill` 和 `todo_write`。其中只有前三个可以合批。更新待办会修改共享状态，始终按顺序执行。
 - **只读命令白名单**：`dir` `ls` `cat` `git status` `git diff` `git log` `python --version` 等。整条命令必须都是只读，出现 `|` `&&` `;` `>` `<` `` ` `` 一律不算
 - **危险规则举例**：`rm -rf`、`del /s /q`、`format`、`diskpart`、fork 炸弹、`git push --force`、`git reset --hard`、`curl ... | sh`、`shutdown`、`pip uninstall`、`reg delete`
 - **记忆目录免审批**：写入 `~/.thinker/projects/<项目>/memory/` 不弹确认（那是它自己的工作区）
 
 模型只能**收紧**（对只读工具也要求确认），不能**放松**。`cmd_runner` 的情况下模型的 `need_user_approve` **完全不生效**——代码是否危险由代码判断，不由想执行它的那个东西判断。
+
+每条工具调用都要经过子任务权限检查。需要人工审批的调用逐个确认，只有执行成功才触发 `PostToolUse`。命令非零退出时会报告退出码，并保留标准输出和标准错误，方便区分搜索无匹配等情况。
 
 ### 工作模式（四档）
 
@@ -528,7 +530,7 @@ thinker mcp add duckduckgo -e HTTPS_PROXY=http://127.0.0.1:7890 -- C:/tools/duck
 │   ├── ui/                     # 显示与输入（theme 管配色符号，见 ui/README.md）
 │   └── mcp_servers/            # 示例 MCP 服务器（weather / calculator）
 ├── demo/plane/                 # 用 Thinker 写的浏览器小游戏（零依赖，含 Node 逻辑回归）
-├── test/                       # 38 个脚本式回归（不是 pytest）：压缩 / mcp / hooks / 模式 / 技能 / 会话 / 清理
+├── test/                       # 39 个脚本式回归（不是 pytest）：压缩 / mcp / hooks / 模式 / 技能 / 会话 / 清理
 ├── docs/
 │   ├── ROADMAP.md              # 还有什么没做、为什么这么排
 │   └── 优化记录/                # 49 份逐轮改动记录（含根因分析）
@@ -544,7 +546,7 @@ thinker mcp add duckduckgo -e HTTPS_PROXY=http://127.0.0.1:7890 -- C:/tools/duck
 
 ## 验证
 
-`test/` 下现在有 **38 个脚本**（都不是 pytest，直接 `python test/xxx.py`，靠打印的 ✓ 和退出码判定结果）。**全部可跑、全部离线**——不联网、不消耗模型额度。
+`test/` 下现在有 **39 个脚本**（都不是 pytest，直接 `python test/xxx.py`，靠打印的 ✓ 和退出码判定结果）。**全部可跑、全部离线**——不联网、不消耗模型额度。
 
 一条命令跑完全部，末尾给汇总：
 

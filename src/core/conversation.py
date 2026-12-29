@@ -21,13 +21,12 @@ Conversation management with refactored UI components and history manager integr
 """
 
 import asyncio  # 【2026-11-06 第 2 轮新增】摘要生成要把同步的接口调用丢到线程池，需要用到它
-import json  # json 库：把模型给的"参数字符串"解析成真正的 Python 字典
 import os  # 【第 13 轮】取当前目录，写进会话文件的 header
 import sys  # 【第 37 轮】外置工具输出失败时把告警打到 stderr
 import traceback  # traceback 库：程序出错时，用它把"出错的完整现场"打印出来，方便排查
 from core.api_client import APIClient, ThinkingChunk, ToolCallChunk  # 导入 API 客户端：真正发请求给大模型的家伙；后两个是"模型还在动"的心跳
 from core.commands import REGISTRY, handle_command, is_command  # 【第 14 轮】斜杠命令：在消息进历史之前截下来；【第 16 轮】REGISTRY 供 Tab 补全
-from core.hooks import HookBlocked, HookRunner  # 【第 32 轮】生命周期 hook（SessionStart / PreToolUse / PostToolUse / SessionEnd）
+from core.hooks import HookRunner  # 【第 32 轮】生命周期 hook（SessionStart / PreToolUse / PostToolUse / SessionEnd）
 from core.limits import MAX_TOOL_OUTPUT_CHARS  # 【第 9 轮】输出上限统一到一处，不再各处各写一个数
 from core.message_repair import repair_dangling_tool_calls  # 【第 37 轮】发请求前兜底补齐悬空工具调用
 from core.tool_output_store import save_tool_output, session_key_from_store  # 【第 37 轮】长工具输出落盘，留路径给模型回读
@@ -42,12 +41,13 @@ from core.modes import (
     normalize_mode,
     status_line,
 )
-from core.permissions import ACTION_ALLOW, READ_ONLY_TOOLS, classify  # 【第 9 轮】权限判定集中到 core/permissions.py
+from core.permissions import PARALLEL_TOOLS, READ_ONLY_TOOLS, classify  # 【第 9 轮】权限判定集中到 core/permissions.py
 from core.prompt.prompt_manager import PromptManager  # 导入提示词管理器：负责生成"系统提示词"
 from core.prompt.reminder import get_reminder  # 导入函数：生成一段"提醒模型去看 todo"的文字
 from core.session import SessionStore  # 【第 13 轮】会话持久化
 from core.stream_pump import StreamInterrupted, iter_stream_with_esc  # 【第 18.7 轮】Esc 在等待首字节时也能打断
-from tools.file_tools import FileSaveFailure, partial_read_for
+from tools.file_tools import partial_read_for
+from tools.tool_result import ToolFailure, ToolResult
 from tools.tool_manager import ToolManager  # 导入工具管理器：负责注册工具、执行工具
 from ui.esc_watcher import EscWatcher  # 【第 13 轮】Esc 打断
 from ui.ui_manager import UIManager  # 导入界面管理器：负责显示和要输入
@@ -77,6 +77,9 @@ __all__ = ["Conversation", "READ_ONLY_TOOLS"]
 #   但它是"对外导出的名字"——test/test_conversation_loop.py 就是从这个模块 import 它的。
 #   不声明 __all__ 的话，PyCharm / flake8 会把它标成"导入后未使用"（黄色波浪线）。
 #   写进 __all__ 等于告诉静态检查：这是我故意留着给外面用的，别报。
+
+
+_MAIN_AGENT_ONLY = frozenset({"task", "skill", "todo_write"})
 
 
 # =============================================================================
@@ -143,38 +146,6 @@ def _classify_transient(exc):
         if names & set(keywords):
             return True, reason
     return False, ""
-
-
-# =============================================================================
-# 【2026-11-17】工具参数"不可用"的两种形态，统一成一个判定
-#
-#   形态一：arguments 不是合法 JSON —— json.loads 直接抛 JSONDecodeError。
-#   形态二：arguments 是合法 JSON，但不是对象（`[]` / `123` / `"abc"`）。
-#          这种更隐蔽：解析这一步是"成功"的，问题要到 classify() 里
-#          第一句 `args.get(...)` 才爆出来，而那里已经离"写历史"很远了。
-#
-#   为什么要一个专门的类，而不是复用 ValueError：
-#     下面 _collect_parallel_batch 和 _handle_tool_calls 都靠 isinstance 分流，
-#     用 ValueError 会把"别处抛的 ValueError"（比如某个工具内部抛的）也误认成
-#     参数错误。——虽然目前的调用链里不会传进来，但判定条件写宽了，
-#     以后加一条路径就会踩到，而这种错法表现为"工具静默不执行"。
-#
-#   为什么不干脆抛异常、让主循环报错：
-#     那样历史里会留下"有 tool_calls、没有 tool 回复"的残缺序列，接口会 400，
-#     会话永久卡住（见 _handle_tool_calls 里的说明）。参数错误是模型能自己改的，
-#     正确做法是把失败原因作为 tool 结果塞回去。
-# =============================================================================
-class _InvalidToolArgs(Exception):
-    """工具参数不可用（能解析但不是 JSON 对象）"""
-
-
-def _is_arg_error(value) -> bool:
-    """这个解析结果是不是"参数不可用"
-
-    参数 value：parsed_args 里的一项，正常是 dict，异常情况是上面两种异常之一。
-    返回：True 表示调用方应该走"造一条工具失败结果"的分支，不要去碰 args。
-    """
-    return isinstance(value, (json.JSONDecodeError, _InvalidToolArgs))
 
 
 # =============================================================================
@@ -966,6 +937,10 @@ class Conversation:
 
         try:  # 开始试
             await self._recursive_message_handling()  # 子 agent 也走同一套主循环
+        except asyncio.CancelledError:
+            # 回到主会话后再写 task 的取消回执。
+            self._discard_current_chat()
+            raise
         except Exception as e:  # 如果子任务出错了
             self._ui_manager.print_error(f"执行子任务时发生系统错误：{e}")  # 报错
             traceback.print_exc()  # 打印现场
@@ -973,7 +948,7 @@ class Conversation:
             # 【2026-11-06 优化】原来是 sys.exit(1)，直接把整个程序干掉：
             #   子 agent 只要有一个工具抛异常，你的 CLI 就退出、主对话上下文全丢。
             #   现在改成"把错误当成子任务的结果交回去"，主 agent 可以自己决定换个做法。
-            return f"子任务执行失败：{e}"  # 返回失败说明，让主 agent 看到并自行补救
+            return ToolFailure(f"子任务执行失败：{e}")  # 返回失败说明，让主 agent 看到并自行补救
         finally:
             # 【第 18 轮】深度的还原从"两条路各减一次"改成 finally 只减一次。
             #   改前正常路径减一次、异常路径减一次，看着对称，但以后加第三条 return
@@ -1549,21 +1524,11 @@ class Conversation:
         #   而且没有任何提示说明这件事发生过。
         #   子 agent 的生命周期本来就短（干完就交差），不需要跨轮提醒的清单；
         #   真要给它进度能力，得把 todos 按历史页分开存，那是另一件事。
-        exclude = (
-            {"task", "skill", "todo_write"} if self.is_subagent else None
-        )  # 子 agent：派活、加载技能、写待办都不给
-        allow = None  # None = 不限制（主 agent、或"继承全部"的子 agent）
+        exclude = _MAIN_AGENT_ONLY if self.is_subagent else None
         agent = self.current_agent
+        allow = None
         if agent is not None and agent.tools is not None:
-            # 白名单里再剔一次 task：万一用户在自己写的 md 里塞了 task（加载时已经告警并剔除），
-            # 或者以后有人手工 register 时绕过了解析，这里仍然兜住。
-            # 【第 21 轮】skill 同理：白名单里写了也不给，和 exclude 那条保持一致。
-            # 【2026-11-17】todo_write 同理：exclude 挡的是"默认全给"的子 agent，
-            #   而写过 .thinker/agents/*.md 的子 agent 走的是 allow 白名单，
-            #   只在 exclude 里加会漏掉这一类。两处都剔，才和上面 skill 的口径一致。
-            allow = {name for name in agent.tools if name not in ("task", "skill", "todo_write")}
-
-        # 【第 33.5 轮】这里不再按模式剪枝——见方法文档里那段撤掉清单层的说明。
+            allow = set(agent.tools) - _MAIN_AGENT_ONLY
         return await self._tool_manager.get_tools_description(exclude=exclude, allow=allow)  # 向工具管理器要清单
 
     @staticmethod
@@ -1604,456 +1569,149 @@ class Conversation:
             return False
 
     async def _handle_tool_calls(self, tool_calls):
-        """处理模型这一轮申请的所有工具（第 15 轮：连续的只读调用并发执行）
-
-        【改前的情况】
-          一个 for 循环里逐个 await：模型想读 5 个文件，就是 5 次
-          "发出去 → 等结果 → 再发下一个"。其中绝大部分时间在等磁盘，纯白等。
-
-        【改后的划分】
-          连续的只读调用攒成一批并发跑；其余（写文件、跑命令、需要审批的、高危的）
-          保持串行——它们之间有先后依赖，并行会把语义搞乱。
-
-        【为什么只并"连续"的一段，而不是把整轮所有只读的都挑出来】
-          模型给出的工具顺序，就是它自己排的执行意图：
-            file_read(a.py) → file_edit(a.py) → file_read(b.py)
-          把第三个提前到第一个旁边并发，读到的就是改动前的内容。
-          只并"相邻的一串只读"，语义上最安全，而收益已经拿到了——
-          真实使用里最高频的就是"一次读好几个文件"。
-
-        参数 tool_calls：模型这一轮申请的工具（SDK 对象，带 id / function）。
-        """
+        """按连续的安全批次调度。单项和合批共享执行函数，只有这里按原序写回执。"""
+        parsed = [ToolManager.parse_arguments(getattr(call.function, "arguments", None)) for call in tool_calls]
+        results = []
         total = len(tool_calls)
+        while len(results) < total:
+            start = len(results)
+            batch, _ = self._collect_parallel_batch(tool_calls, parsed, start)
+            if not batch:
+                batch = [(tool_calls[start], parsed[start])]
 
-        # 先把参数统一解析一遍，供"收集批次"和"单条执行"两条路复用。
-        # 为什么不在各自的分支里临时解析：批次收集需要**提前**看后面几条能不能并，
-        # 到那时候再解析就是同一份 JSON 解两次。
-        #
-        # 【2026-11-17 补】"合法 JSON 但不是对象"也要当成参数错误。
-        #   json.loads 只挡语法错误：`"[]"`、`"123"`、`"\"abc\""` 都能解析成功，
-        #   但模型给出的工具参数必须是对象（后面每个工具都按 dict 取 key）。
-        #   改前这些值会直接流到 classify()，第一句 `args.get("need_user_approve")`
-        #   就 AttributeError —— 而这个异常没有人接（本方法外面只有主循环那一层 try），
-        #   结果是：assistant 的 tool_calls 已经写进历史（见上面的 add_message），
-        #   一条 tool 回复都没写回，整个会话到此为止；再 --continue 也会因为
-        #   "tool_calls 后面必须跟 tool 消息"被接口 400 拒掉，且会话文件是 append-only，
-        #   修不好，只能 /clear 丢掉上下文。
-        #   用一个专门的异常类型表示"参数不可用"，让它走上和 JSONDecodeError 完全相同的
-        #   兜底路径（造一条工具失败结果塞回历史，让模型下一轮自己改对）。
-        parsed_args = []
-        for call in tool_calls:
+            jobs = [asyncio.create_task(self._execute_tool(call, args)) for call, args in batch]
             try:
-                value = json.loads(call.function.arguments)
-            except json.JSONDecodeError as e:
-                parsed_args.append(e)  # 解析失败的异常先存着，轮到它时再报错
-                continue
-            if not isinstance(value, dict):
-                # 内存里只放异常对象，不放原值：后面两条路径都只认"是不是错误"，
-                # 原值塞进消息里还可能把一大段内容写进日志。
-                parsed_args.append(
-                    _InvalidToolArgs(
-                        f"工具参数必须是 JSON 对象，实际是 {type(value).__name__}"
-                    )
-                )
-                continue
-            parsed_args.append(value)
+                # 单个工具取消或抛错，不影响同批其他工具。
+                outputs = await asyncio.gather(*jobs, return_exceptions=True)
+            except asyncio.CancelledError:
+                # 整轮取消时 gather 已取消在途任务。保留已完成的结果，补齐尚未启动的 ID。
+                for index in range(start, total):
+                    offset = index - start
+                    output = asyncio.CancelledError()
+                    if offset < len(jobs):
+                        job = jobs[offset]
+                        if job.done() and not job.cancelled():
+                            output = job.exception() or job.result()
+                    self._finish_tool_call(tool_calls[index], parsed[index], output, index == total - 1)
+                raise
 
-        index = 0
-        while index < total:
-            tool_call = tool_calls[index]
-            parsed = parsed_args[index]
-            is_last_tool = (index == total - 1)  # 整轮最后一条要挂 todo 提醒
-
-            if _is_arg_error(parsed):
-                # 模型把参数写成了非法 JSON。这里不抛异常，而是造一条"失败结果"塞回历史，
-                # 让它下一轮自己改对（和工具执行失败的处理一致）。
-                self._ui_manager.print_error(f"Tool parameter parsing failed: {parsed}")
-                # 【2026-11-17】文案带上具体原因：现在这条分支同时服务"JSON 语法错"
-                #   和"能解析但不是对象"两种情形，一句固定的"不是合法 JSON"
-                #   会把后者的现象描述反了（它明明是合法 JSON），模型照着这句话
-                #   修语法反而越修越偏。把异常原文拼进去，它一眼就知道该改成对象。
-                self.add_message({
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,  # 必须对上号，否则接口会拒
-                    "name": tool_call.function.name,
-                    "content": [
-                        {"type": "text", "text": f"工具调用失败：{parsed}。"
-                                                  "tool 的 arguments 必须是一个合法的 JSON 对象，"
-                                                  "请按参数说明重新生成后重试。"}
-                    ],
-                })
-                index += 1
-                continue
-
-            args = parsed
-            # 【第 33 轮】把当前模式传进去：判定结果从"问/不问"变成三态
-            # 【第 33.5 轮】再多传一个"是否自声明只读"——MCP 工具靠它决定
-            #   计划模式下直接放行还是问用户一次（Claude Code 的做法）。
-            decision = classify(
-                tool_call.function.name, args, self.mode,
-                self._readonly_hint(tool_call.function.name),
-            )
-
-            # 先看看能不能攒一批并发（至少两条才值得并，一条并了反而多一层开销）
-            batch, next_index = self._collect_parallel_batch(tool_calls, parsed_args, index)
-            if len(batch) >= 2:
-                # 这批的最后一条是不是整轮的最后一个？是就把 todo 提醒挂上去
-                await self._execute_tools_parallel(batch, reminder_on_last=(next_index == total))
-                index = next_index
-                continue
-
-            # ---- 单条路径：和以前完全一样（含审批、拒绝、高危提示）----
-            # 【第 32 轮】PreToolUse 放在权限确认之前：被 hook 拦掉的调用不该先让用户点一次同意。
-            #   批量路径在 _execute_tools_parallel 的 run_one 里跑（那边每条都要过，
-            #   因为收集批次时只判断了"能不能并发"，没跑过 hook）。
-            hook_reason = await self._pre_tool_hooks(tool_call.function.name, args)
-            if hook_reason:
-                # 先画"它想干什么"再报拦截原因：用户需要看到被拦的是哪条命令
-                self._ui_manager.show_preparing_tool(tool_call.function.name, args)
-                self._ui_manager.print_warning(f"被 hook 拦下：{hook_reason}")
-                self._add_tool_response(
-                    tool_call,
-                    "这次调用被 PreToolUse hook 拒绝，工具没有执行。\n"
-                    f"原因：{hook_reason}\n"
-                    "如果这是误拦截，请换个做法；确实无法完成就直接向用户说明。",
-                    is_last_tool,
-                )
-                index += 1
-                continue
-
-            # 【第 33 轮】deny：计划模式下的写操作。
-            #   为什么放在 hook 之后：hook 是用户自己配的规则（可能要记审计日志），
-            #   被 hook 拦下的调用同样不该执行；先让 hook 看一眼，再按模式拒绝。
-            #   为什么放在 show_preparing_tool 之前：被拒绝的调用没有"执行"这一步，
-            #   屏幕上画一个工具头再跟上"没执行"，看起来像是执行失败，
-            #   而它其实是"压根没允许"。一行拦截提示更准确。
-            if decision.is_denied:
-                # 【第 33.5 轮】提示里补上"被拦的具体是什么"。
-                #   第 33 轮只打了工具名（`已拦截（计划模式）：cmd_runner`），
-                #   用户看不出拦的是哪条命令——尤其是 cmd_runner 这种一个工具
-                #   对应无数命令的情况，这条提示等于没说。
-                #   format_tool_call 会把参数压成一行摘要并截断，和批准弹窗
-                #   用的是同一个函数，屏幕上不会出现两种写法。
-                shown = self._ui_manager.format_tool_call(tool_call.function.name, args)
-                self._ui_manager.print_warning(f"已拦截（计划模式）：{shown}")
-                # 完整理由写回历史，模型下一轮据此改道。理由里已经写明"改用只读工具"
-                # 和"让用户切模式"两条出路，所以这里不需要再补话。
-                self._add_tool_response(
-                    tool_call,
-                    f"这次调用被拦截，工具没有执行。\n{decision.reason}",
-                    is_last_tool,
-                )
-                index += 1
-                continue
-
-            # 【2026-11-06 第 8.2 轮】先把"要干什么"画出来，再问"要不要干"。
-            #   改前是反过来的：先弹一段 "Tool: xxx, args: {...}"，用户点完同意，
-            #   下面才出现 ⏺ cmd_runner(dir) 那行。结果是同一个命令在屏幕上出现两次，
-            #   第一次还是一坨没排版的字典。现在头部只画一次，顺序也符合人的阅读习惯。
-            self._ui_manager.show_preparing_tool(tool_call.function.name, args)
-
-            if decision.is_high_risk and decision.need_approval:  # 【第 9 轮】高危操作先亮红牌再问
-                self._ui_manager.print_warning(f"高危操作（{decision.reason}）：回车将默认拒绝，确认执行请输入 y。")
-            elif decision.is_high_risk:
-                # 【第 33 轮】自动模式：高危但不停下来问。不阻断，只留一行痕迹——
-                #   用户要的是"全放开"，但事后完全不知道跑过一条 `del /s /q`
-                #   属于装瞎。这行提示不影响任何行为，删掉也只是少一行输出。
-                self._ui_manager.print_warning(f"自动模式执行高危操作（{decision.reason}）")
-
-            should_execute = True  # 默认执行；下面要问用户时再按回答改写
-            content = ""  # 用户拒绝时说的话
-
-            if decision.need_approval:
-                # 【第 8.2 轮】问题只问"是否执行"，参数已经在上面那行里了。
-                # 【第 9 轮】高危操作传 default_yes=False：不填就打回，必须显式确认。
-                should_execute, content = await self._ui_manager.wait_for_user_approval(
-                    default_yes=not decision.is_high_risk
-                )
-
-            if should_execute:
-                # show_header=False：头部上面已经画过了，别再画一遍
-                await self._execute_tool(tool_call, args, is_last_tool, show_header=False)
-            else:  # 用户拒绝了
-                self._ui_manager.show_tool_denied(content)
-                self._add_tool_response(tool_call, f"用户拒绝执行这个工具。用户的说明：{content}", is_last_tool)
-                # 把"用户拒绝了，理由是..."当作工具结果告诉模型，让它换个做法
-
-            index += 1
+            for (call, args), output in zip(batch, outputs):
+                result = self._finish_tool_call(call, args, output, len(results) == total - 1)
+                results.append(result)
+        return results
 
     @staticmethod
-    def _can_run_in_parallel(tool_name: str, decision) -> bool:
-        """这次调用能不能并进批次（2026-11-08 第 15 轮新增）
-
-        三个条件缺一不可：
-          1. 在只读工具清单里——只有只读才没有先后依赖；
-          2. 判定结果必须是 allow——要停下来问人（ask），并行就没意义（人只有一个）；
-             被模式拒绝（deny）的也不并发，它根本不会执行，凑进批次只会把
-             "拦截提示"和真正执行的结果混在一起。
-          3. 不是高危——高危必须单独走，合批会把"回车默认拒绝"的提示挤在一起，
-             用户根本分不清那句话对应哪条命令。
-
-        只认 READ_ONLY_TOOLS 这个集合，不自己判断"这个工具看起来是只读的"：
-          判据只有一份（core/permissions.py），两处各判一次迟早不一致。
-
-        【第 33 轮】把 `not need_approval` 换成 `action == allow`：
-          三态之后 "不需要审批" 不等于 "可以执行"——deny 也不审批。
-          用 action 判断才没有歧义。
-        """
-        return (
-            tool_name in READ_ONLY_TOOLS
-            and decision.action == ACTION_ALLOW
-            and not decision.is_high_risk
-        )
-
-    def _collect_parallel_batch(self, tool_calls, parsed_args, start):
-        """从 start 开始往后收集"连续可并发"的调用（第 15 轮新增）
-
-        返回 (batch, next_index)：
-          batch      —— [(tool_call, args), ...]。**可能是空列表**：
-                        说明 start 这一条自己就不能并发（写操作、要审批、高危），
-                        调用方据此走单条路径，把审批流程走完整。
-          next_index —— 下一条要处理的序号（遇到不可并发的就停在那里）
-
-        三种情况会停下：
-          · 参数不是合法 JSON——它需要单独回一条"参数错误"，不能并进批次；
-          · 工具不是只读的、或需要审批——见 _can_run_in_parallel；
-          · 已经到这一轮末尾。
-
-        复杂度说明：最坏情况每条只调用一次 classify，整轮 O(n)；
-        因为收集过的下标不会再被收集（index 直接跳到 next_index），不会重复判。
-        """
+    def _collect_parallel_batch(tool_calls, parsed_args, start):
+        """只合并连续的文件查询。审批提示和额外命令参数均单独处理。"""
         batch = []
         index = start
-        total = len(tool_calls)
-
-        while index < total:
-            parsed = parsed_args[index]
-            if _is_arg_error(parsed):  # 留给单条路径单独报错
-                # 【2026-11-17】判定从 isinstance(…, JSONDecodeError) 改成 _is_arg_error()：
-                #   除了语法错误，还要让"合法 JSON 但不是对象"也在这里断开批次，
-                #   否则它会被塞进并发批，在 _execute_tools_parallel 里取 .items() 时炸掉。
+        while index < len(tool_calls):
+            call, args = tool_calls[index], parsed_args[index]
+            if call.function.name not in PARALLEL_TOOLS or not isinstance(args, dict):
                 break
-            name = tool_calls[index].function.name
-            # 【第 33 轮】带上当前模式：plan 模式下只读工具仍是 allow，
-            #   判定结果和 default 一样，所以这一处不需要额外分支。
-            # 【第 33.5 轮】自声明只读的 MCP 工具会走 allow，同样可以并发。
-            if not self._can_run_in_parallel(
-                name, classify(name, parsed, self.mode, self._readonly_hint(name))
-            ):
+            if args.get("need_user_approve") or "command" in args:
                 break
-            batch.append((tool_calls[index], parsed))
+            batch.append((call, args))
             index += 1
-
         return batch, index
 
-    async def _execute_tools_parallel(self, batch, reminder_on_last=False):
-        """并发执行一批只读工具，结果按申请顺序写回（2026-11-08 第 15 轮新增）
+    def _finish_tool_call(self, call, args, output, is_last):
+        """把异常和取消转成明确的回执，界面和模型使用相同的状态。"""
+        if isinstance(output, asyncio.CancelledError):
+            result = ToolResult("工具调用已取消。", "cancelled")
+        elif isinstance(output, Exception):
+            result = ToolFailure(str(output) or type(output).__name__)
+        else:
+            result = output
 
-        两个必须守住的东西：
-
-          1. **界面先画完所有头，再统一画结果。**
-             边跑边画的话，屏幕上会变成"第二个头 → 第一个结果"的交叉顺序，
-             用户根本对不上哪条结果属于哪次调用。
-
-          2. **历史按申请顺序写回，不按完成顺序。**
-             并发完成顺序是不确定的；而历史顺序会被落盘、被下一轮请求读到。
-             真按完成顺序写，同一个会话每次重放的消息顺序都不一样，
-             排查问题时没法对照，缓存前缀也会随机失效。
-             （tool 消息之间本来靠 tool_call_id 对应，顺序不影响接口，
-               但"稳定"比"合法"更值钱。）
-
-        参数 batch：[(tool_call, args), ...]，调用方保证长度 ≥ 2 且都可并发。
-        参数 reminder_on_last：这批的最后一条是不是整轮最后一条，是就挂 todo 提醒。
-        """
-        # 1) 先把这一批的"⏺ 工具名(参数)"全部画出来
-        for call, args in batch:
-            self._ui_manager.show_preparing_tool(
-                call.function.name,
-                {k: v for k, v in args.items() if k != "need_user_approve"},
-            )
-
-        # 2) 并发执行
-        #    为什么不用 gather(return_exceptions=True)：
-        #      那样拿回来的是"结果或异常对象"混在一起，类型要再分一次。
-        #      这里让 run_one 自己兜住异常，语义更清楚：返回值正常 = 成功，是 Exception = 失败。
-        #    为什么要兜异常：第 14.2 轮起 run_tool 会把异常往上抛（不再吞成字符串），
-        #      如果不管，一条失败会把整批 gather 打断——"一个文件读不到，其他四个也不读了"，
-        #      这比串行还糟。
-        async def run_one(call, args):
-            tool_args = {k: v for k, v in args.items() if k != "need_user_approve"}
-            try:
-                # 【第 32 轮】批里每一条都要过 PreToolUse——收集批次时只判断了
-                #   "能不能并发"，并没有跑过 hook（并发判断是同步的，hook 是异步的）。
-                #   用异常表示拒绝：gather 里只中断这一条，同批其他条照常完成。
-                reason = await self._pre_tool_hooks(call.function.name, tool_args)
-                if reason:
-                    raise HookBlocked(reason)
-
-                result = await self._tool_manager.run_tool(call.function.name, **tool_args)
-
-                # PostToolUse 只在成功之后跑；追加文本和结果一起写回历史
-                extra = await self._post_tool_hooks(call.function.name, tool_args, result)
-                if extra and isinstance(result, str):
-                    return result + extra
-                return result
-            except Exception as e:
-                return e
-
-        results = await asyncio.gather(*(run_one(call, args) for call, args in batch))
-
-        # 3) 按申请顺序写回界面和历史
-        for offset, ((call, args), result) in enumerate(zip(batch, results)):
-            tool_args = {k: v for k, v in args.items() if k != "need_user_approve"}
-            is_last = reminder_on_last and offset == len(batch) - 1
-            if isinstance(result, Exception):
-                self._finish_tool_call(call, tool_args, result, is_last, error=True)
-            else:
-                self._finish_tool_call(call, tool_args, result, is_last)
-
-    def _finish_tool_call(self, tool_call, tool_args, result, is_last_tool, error=False):
-        """把一次工具执行的结果同时写进界面和历史（2026-11-08 第 15 轮抽出）
-
-        为什么抽出来：串行路径（_execute_tool）和并发路径（_execute_tools_parallel）
-        都要做"显示结果 + 写进历史"这两步。复制两份的话，
-        以后改失败提示的措辞（比如补一句"建议先 file_read 再 file_edit"）必然只改一处。
-
-        参数 error=True 表示 result 其实是异常对象：
-          界面标红；写进历史时加上"工具调用失败，原因："前缀，
-          让模型能区分"工具返回的内容"和"工具没跑成"——这是 agent 自我纠错的入口。
-        """
         text = str(result)
-        self._ui_manager.show_tool_execution(
-            tool_call.function.name,
-            tool_args,
-            success=not error,
-            result=text,
-        )
-        self._add_tool_response(
-            tool_call,
-            f"工具调用失败，原因：{text}" if error else text,
-            is_last_tool,
-        )
+        if result.status == "cancelled":
+            self._ui_manager.print_warning(text)
+        elif isinstance(args, ToolFailure):
+            self._ui_manager.print_error(f"Tool parameter parsing failed: {text}")
+        elif result.status in ("success", "failed"):
+            self._ui_manager.show_tool_execution(
+                call.function.name, args, success=result.status == "success", result=text,
+            )
+        if result.status == "failed":
+            text = f"工具调用失败，原因：{text}"
+        self._add_tool_response(call, text, is_last)
+        return result
 
     def _is_tool_allowed(self, tool_name: str) -> bool:
-        """这个工具对「当前正在干活的 agent」是否可用（第 18 轮新增）
-
-        三层白名单里的第二层（第一层是清单里不给，第三层是说明书里只说有哪几个）。
-        为什么清单层不够：模型是有记忆的，它可能凭上一轮的工具清单、或者凭训练里的
-        习惯直接写出一个工具名。清单层只是"看不到"，不是"用不了"。
-        这里在执行前再拦一次，把拒绝理由写进工具结果——模型下一轮就能改道。
-
-        三种情况：
-          · 主 agent（current_agent 为 None）→ 全部允许；
-          · 子 agent 且 tools 为 None（继承全部）→ 允许，但 task 永远不许；
-          · 子 agent 且 tools 有值 → 只允许名单里的，task 永远不许。
-
-        【第 33 轮】曾在这里加过一道"当前模式"的闸（plan 下白名单外的工具直接不可用）。
-        【第 33.5 轮撤掉】模式约束现在只在权限层实现（classify 的 plan 分支）。
-          为什么能撤：清单层也不剪了，工具全部下发；模式要不要执行由 classify 判，
-          那里能给出"为什么不行、方案该怎么写"的具体理由，比这里一句
-          "不可用"更有用。两层各判一次，反而容易出现"清单给了、这里拦了、
-          模型不知道听谁的"这种自相矛盾。
-          子 agent 的白名单闸保留在下面——那是"子 agent 永远比父更窄"的约束，
-          和模式无关。
-        """
+        """即使模型绕过了工具清单，执行时也要独立检查子任务权限。"""
         agent = self.current_agent
-        if agent is None:
-            return True  # 主 agent：没有任何限制
-        if tool_name == "task":
-            # 子 agent 不能再派活。这是三道闸里最里的一道，和 task.py 里的第二道重复，
-            # 但重复是故意的：task.py 那层只拦"从 task 工具进来的调用"，
-            # 这一层拦的是"任何路径发起的调用"。
+        if agent is None and not getattr(self, "_task_depth", 0):
+            return True
+        if tool_name in _MAIN_AGENT_ONLY:
             return False
-        if tool_name == "skill":
-            # 【第 21 轮】子 agent 也不能加载技能。清单层已经不给它看了（_get_available_tools），
-            # 但模型可能凭上一轮的工具清单、或者凭训练里的习惯直接写出工具名，
-            # 所以执行层再拦一次。拒绝理由要写清"自己去干"，否则模型会绕着试。
-            return False
-        if tool_name == "todo_write":
-            # 【2026-11-17 补】子 agent 不能写待办清单。理由和 skill 那层不同：
-            #   skill 是「不该看」，todo_write 是「一写就破坏主 agent 的状态」。
-            #   TodoWrite 是单例实例（ToolManager 只 register 一次），todos 存在实例属性上，
-            #   子 agent 与主 agent 共用同一个对象；子 agent 调一次就是整体替换，
-            #   主 agent 的清单被静默覆盖，之后每轮注入的 todo 提醒都指向子任务。
-            #   清单层（_get_available_tools 的 exclude / allow）已经把它拿掉了，
-            #   这里兜的是「模型凭上一轮记忆直接写出工具名」那条路。
-            return False
-        if agent.tools is None:
-            return True  # 继承全部（除 task）
-        return tool_name in agent.tools
+        return agent is None or agent.tools is None or tool_name in agent.tools
 
-    async def _execute_tool(self, tool_call, args, is_last_tool=False, show_header=True):
-        """Execute a tool call and handle the response.（执行一个工具，成功失败都要有回应）
+    async def _execute_tool(self, tool_call, args) -> ToolResult:
+        """每次调用只判定一次权限。拒绝时不调用工具，只有成功才运行 PostToolUse。"""
+        if isinstance(args, ToolFailure):
+            return args
+        name = tool_call.function.name
+        if name == "file_write":
+            # 只有本地的二次确认才能生成这个凭据。
+            args.pop("_approved_read", None)
+        hook_reason = await self._pre_tool_hooks(name, args.copy())
+        if hook_reason:
+            self._ui_manager.show_preparing_tool(name, args)
+            self._ui_manager.print_warning(f"被 hook 拦下：{hook_reason}")
+            return ToolResult(f"这次调用被 PreToolUse hook 拒绝，工具没有执行。\n原因：{hook_reason}", "denied")
 
-        参数 show_header（2026-11-06 第 8.2 轮新增）：
-          False 表示"⏺ 工具名(参数) 这一行已经画过了"。
-          需要审批的调用会先画头再提问，所以进来时开关是关的；
-          只读工具直接进这里，开关还是开的，自己画。
-
-        【2026-11-08 第 15 轮】成功/失败的收尾统一交给 _finish_tool_call，
-          这里只保留"执行"这一段——两条路径（串行/并发）共用同一套收尾。
-        """
-        tool_args = {k: v for k, v in args.items() if k != 'need_user_approve'}
-        # 上面这行是"过滤字典"：把 need_user_approve 这个标记去掉，
-        # 因为它是给我们看的，不是给工具本身用的参数。用的是字典推导式。
-
-        # 【第 18 轮】执行层硬闸：类型白名单外的工具，就算模型硬调也执行不了。
-        #   为什么拒绝理由要带上"可用工具清单"：
-        #     只说"不可用"的话，模型下一轮十有八九再猜一个名字撞一次；
-        #     把清单给它，同一轮就能改道（这个教训在 task 的未知类型提示上已经吃过一次）。
-        if not self._is_tool_allowed(tool_call.function.name):
+        if not self._is_tool_allowed(name):
             agent = self.current_agent
-            available = agent.tools_text() if agent is not None else "（未知）"
-            agent_name = agent.name if agent is not None else "未知类型"
-            reason = (
-                f"工具 '{tool_call.function.name}' 对当前子 agent（{agent_name}）不可用。\n"
-                f"当前可用的工具：{available}。\n"
-                "请改用这些工具完成任务；确实做不到就直接在汇报里说明，不要绕道。"
-            )
-            self._finish_tool_call(tool_call, reason, is_last_tool, error=True)
-            return
+            reason = f"工具 '{name}' 对当前子 agent（{getattr(agent, 'name', '未知类型')}）不可用。"
+            if callable(getattr(agent, "tools_text", None)):
+                reason += f"\n当前可用的工具：{agent.tools_text()}。"
+            self._ui_manager.print_warning(reason)
+            return ToolResult(reason, "denied")
 
-        if show_header:  # 没画过才画，避免同一个调用出现两行头
-            self._ui_manager.show_preparing_tool(tool_call.function.name, tool_args)  # 显示"准备调用 xx 工具"
+        decision = classify(name, args, self.mode, self._readonly_hint(name))
+        if decision.is_denied:
+            shown = self._ui_manager.format_tool_call(name, args)
+            self._ui_manager.print_warning(f"已拦截（计划模式）：{shown}")
+            return ToolResult(f"这次调用被拦截，工具没有执行。\n{decision.reason}", "denied")
 
-        execution_args = tool_args
-        if tool_call.function.name == "file_write":
-            # 确认只绑定本次调用读到的版本。模型参数不能替代用户确认，
-            # 内部凭据也不能传入历史、界面或 PostToolUse。
-            tool_args.pop("_approved_read", None)
-            partial = partial_read_for(tool_args.get("path"))
+        args.pop("need_user_approve", None)
+        self._ui_manager.show_preparing_tool(name, args)
+        if decision.is_high_risk and decision.need_approval:
+            self._ui_manager.print_warning(f"高危操作（{decision.reason}）：回车将默认拒绝，确认执行请输入 y。")
+        elif decision.is_high_risk:
+            self._ui_manager.print_warning(f"自动模式执行高危操作（{decision.reason}）")
+
+        if decision.need_approval:
+            approved, reason = await self._ui_manager.wait_for_user_approval(default_yes=not decision.is_high_risk)
+            if not approved:
+                self._ui_manager.show_tool_denied(reason)
+                return ToolResult(f"用户拒绝执行这个工具。用户的说明：{reason}", "denied")
+
+        execution_args = args
+        if name == "file_write":
+            partial = partial_read_for(args.get("path"))
             if partial is not None:
                 self._ui_manager.print_warning(
-                    f"只看过 {tool_args['path']} 的部分内容，整体覆盖会替换未展示的内容。"
+                    f"只看过 {args['path']} 的部分内容，整体覆盖会替换未展示的内容。"
                     "回车默认拒绝，确认覆盖请输入 y。"
                 )
                 approved, reason = await self._ui_manager.wait_for_user_approval(default_yes=False)
                 if not approved:
                     self._ui_manager.show_tool_denied(reason)
-                    self._add_tool_response(tool_call, f"用户拒绝覆盖未完整读取的文件。{reason}", is_last_tool)
-                    return
-                execution_args = dict(tool_args, _approved_read=partial)
+                    return ToolResult(f"用户拒绝覆盖未完整读取的文件。{reason}", "denied")
+                execution_args = dict(args, _approved_read=partial)
 
+        result = ToolResult.from_output(await self._tool_manager.run_tool(name, **execution_args))
+        if result.status != "success":
+            return result
         try:
-            tool_response = await self._tool_manager.run_tool(tool_call.function.name, **execution_args)
-        except Exception as e:  # 如果工具执行时抛错（第 14.2 轮起会真的抛上来）
-            # 关键设计：工具失败不是"程序崩了"，而是"给模型一条失败消息"，
-            # 让模型自己看到错误、自己想办法补救。这是 agent 能自我纠错的核心。
-            self._finish_tool_call(tool_call, tool_args, e, is_last_tool, error=True)
-            return
-
-        if isinstance(tool_response, FileSaveFailure):
-            self._finish_tool_call(tool_call, tool_args, tool_response, is_last_tool, error=True)
-            return
-
-        # 【第 32 轮】PostToolUse：成功之后、写回之前跑。
-        #   放在这里而不是更上层，是因为只有这一处知道"工具真的成功返回了"——
-        #   失败路径已经 return 了，不会误触发格式化/记日志这类 hook。
-        extra = await self._post_tool_hooks(tool_call.function.name, tool_args, tool_response)
-        if extra and isinstance(tool_response, str):
-            tool_response = tool_response + extra
-
-        self._finish_tool_call(tool_call, tool_args, tool_response, is_last_tool)
+            extra = await self._post_tool_hooks(name, args, result)
+        except Exception as exc:
+            # 工具可能已经写盘。后置脚本异常不能让模型误以为需要重试写入。
+            self._ui_manager.print_warning(f"PostToolUse 执行异常：{exc}")
+            return result
+        return result.with_note(extra) if extra else result
 
     def _add_tool_response(self, tool_call, content, is_last_tool=False):
         """Add tool response to message history through history manager.（把工具结果存进历史）

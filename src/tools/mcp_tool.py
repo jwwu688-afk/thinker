@@ -12,8 +12,8 @@
 # 所以需要这个"适配器"来翻译一下。这个设计模式叫"适配器模式"。
 # =============================================================================
 
-import json  # 导入了但没用到（可以忽略）
-from tools.base_tool import BaseTool  # 导入父类，让包装后的对象长得跟普通工具一样
+from tools.base_tool import BaseTool
+from tools.tool_result import ToolFailure, ToolResult
 from mcp import ClientSession, Tool  # 导入 MCP 的"会话"和"工具描述"两个类型
 
 
@@ -56,17 +56,18 @@ class McpTool(BaseTool):
         return bool(hint)
 
     async def act(self, **kwargs):
-        # 执行：把参数原样转发给远程服务器，等它返回结果
-        try:  # 试
+        try:
             response = await self.session.call_tool(self.tool.name, kwargs)
-            # call_tool 就是"远程调用"：告诉服务器"请执行你那个叫 xxx 的工具，参数是这些"
-            return self._content_to_text(response.content)
-            # 【2026-11-07 修复】原来直接返回 response.content，那是一个 TextContent 对象列表，
-            # 拼进对话后模型看到的是 [TextContent(type='text', text='6', annotations=None, meta=None)]
-            # ——相当于把 Python 的 repr 喂给模型，它得自己猜哪个才是结果。
-            # 现在把里面的 text 抽出来，模型直接看到 "6"。
-        except Exception as e:  # 如果远程调用失败（服务器挂了、参数不对等）
-            return f"调用外部 MCP 工具 {self.tool.name} 时出错：{e}"  # 返回错误信息，让模型知道
+            # SDK 版本不同可能使用不同拼写，任一个明确报错都要保留。
+            def get(key):
+                return response.get(key) if isinstance(response, dict) else getattr(response, key, None)
+
+            text = self._content_to_text(get("content") or [])
+            if get("is_error") or get("isError"):
+                return ToolFailure(text or f"MCP 工具 {self.tool.name} 报告错误，未提供说明。")
+            return ToolResult(text)
+        except Exception as exc:
+            return ToolFailure(f"调用外部 MCP 工具 {self.tool.name} 时出错：{type(exc).__name__}: {exc}")
 
     @staticmethod
     def _content_to_text(content) -> str:
@@ -81,7 +82,7 @@ class McpTool(BaseTool):
         if isinstance(content, (list, tuple)):  # 标准形态：内容块列表
             parts = []
             for item in content:
-                text = getattr(item, "text", None)  # TextContent 的正文
+                text = item.get("text") if isinstance(item, dict) else getattr(item, "text", None)
                 parts.append(text if text is not None else str(item))
             return "\n".join(parts)
         return str(content)

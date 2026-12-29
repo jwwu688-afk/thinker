@@ -63,6 +63,7 @@ from dataclasses import dataclass
 from pathlib import Path  # 路径对象，处理绝对路径 / 相对路径比字符串方便
 
 from core.limits import MAX_TOOL_OUTPUT_CHARS
+from tools.tool_result import ToolFailure
 from tools.base_tool import BaseTool  # 导入父类：所有工具都得有 act / json_schema / get_status
 
 
@@ -313,26 +314,26 @@ class FileRead(BaseTool):
         # need_user_approve 只留在 act 的签名里（工具清单要它），函数体用不到
         resolved, error = _resolve_path(path)  # 统一成绝对路径（第 15.2 轮起不再检查越界）
         if error:  # 路径有问题，直接把中文提示交回给模型
-            return error
+            return ToolFailure(error)
 
         if not resolved.exists():  # 文件不存在
-            return f"文件不存在：{resolved}"
+            return ToolFailure(f"文件不存在：{resolved}")
         if not resolved.is_file():  # 给的是目录（或者别的特殊文件）
-            return f"这不是一个文件：{resolved}。如果是想看目录里有什么，请用 file_glob。"
+            return ToolFailure(f"这不是一个文件：{resolved}。如果是想看目录里有什么，请用 file_glob。")
 
         try:  # 参数清洗：模型偶尔会传字符串、负数或者特别大的数
             offset = int(offset)
             limit = int(limit)
         except (TypeError, ValueError):
-            return "参数错误：offset 和 limit 必须是整数。"
+            return ToolFailure("参数错误：offset 和 limit 必须是整数。")
         offset = max(0, offset)  # 负数当成 0
         limit = max(1, min(limit, MAX_READ_LINES))  # 夹在 1 到 2000 之间
 
         raw, text, encoding, error = _read_text(resolved)  # 按编码顺序解码
         if error:  # 读失败了（权限、被占用等）
-            return error
+            return ToolFailure(error)
         if _is_binary(raw):  # 二进制文件不该按文本读，读出来是一屏乱码
-            return f"这是二进制文件，无法按文本读取：{resolved}"
+            return ToolFailure(f"这是二进制文件，无法按文本读取：{resolved}")
 
         lines = text.splitlines()
         total = len(lines)
@@ -418,7 +419,7 @@ class FileRead(BaseTool):
 # 三、file_write：新建 / 覆盖整个文件
 # -----------------------------------------------------------------------------
 
-class FileSaveFailure(str):
+class FileSaveFailure(ToolFailure):
     """保留工具直接调用的文本回执，同时让会话跳过成功后的 Hook。"""
 
 
@@ -663,16 +664,16 @@ class FileGlob(BaseTool):
 
     def _act(self, pattern, path):
         if not pattern or not isinstance(pattern, str):  # 没给模式就没法找
-            return "请提供文件名模式（pattern），例如 **/*.py 或 src/**/*.md。"
+            return ToolFailure("请提供文件名模式（pattern），例如 **/*.py 或 src/**/*.md。")
 
         if path:  # 允许指定从哪个子目录开始找
             root, error = _resolve_path(path)
             if error:
-                return error
+                return ToolFailure(error)
         else:
             root = WORKSPACE_ROOT  # 不指定就从工作区根目录找
         if not root.is_dir():
-            return f"搜索起点不是目录：{root}"
+            return ToolFailure(f"搜索起点不是目录：{root}")
 
         normalized = pattern.replace("\\", "/")  # 统一分隔符，Windows 上也能用 **/*.py
         full_pattern = str(root / normalized)  # 拼成绝对路径再交给 glob
@@ -681,7 +682,7 @@ class FileGlob(BaseTool):
         try:
             matches = globlib.glob(full_pattern, recursive=True)  # recursive=True 才支持 **
         except Exception as e:
-            return f"文件名模式无效：{e}"
+            return ToolFailure(f"文件名模式无效：{e}")
 
         results = []  # 攒通过检查的结果
         for item in matches:
@@ -794,22 +795,22 @@ class FileGrep(BaseTool):
 
     def _act(self, pattern, path, include, case_sensitive):
         if not pattern or not isinstance(pattern, str):
-            return "请提供要搜索的内容（pattern），支持正则表达式。"
+            return ToolFailure("请提供要搜索的内容（pattern），支持正则表达式。")
 
         flags = 0 if case_sensitive else re.IGNORECASE  # 默认不区分大小写，更容易找到
         try:
             regex = re.compile(pattern, flags)  # 先编译，语法错了早点告诉模型
         except re.error as e:
-            return f"正则表达式无效：{e}。如果只是想搜普通文字，请避开 . * ( ) [ ] 这些特殊符号。"
+            return ToolFailure(f"正则表达式无效：{e}。如果只是想搜普通文字，请避开 . * ( ) [ ] 这些特殊符号。")
 
         if path:  # 可以限定在某个子目录里搜
             root, error = _resolve_path(path)
             if error:
-                return error
+                return ToolFailure(error)
         else:
             root = WORKSPACE_ROOT
         if not root.is_dir():
-            return f"搜索起点不是目录：{root}"
+            return ToolFailure(f"搜索起点不是目录：{root}")
 
         hits = []  # 攒命中结果
         scanned = 0  # 扫了多少个文件，用来在回执里说明

@@ -20,6 +20,7 @@ from dataclasses import dataclass  # dataclass 装饰器：让"只装数据的�
 import os  # os 库：读环境变量
 from typing import Any, Optional, Tuple  # 【第 9 轮】类型标注：原来自定义函数写成 -> any（内置函数 any），是错的
 from dotenv import load_dotenv  # 导入用于读取 .env 文件的函数
+from tools.tool_result import ToolFailure
 from ui.ui_manager import UIManager  # 导入界面管理器：压缩时要给用户提示一句
 from enum import Enum  # Enum 用来做"枚举"：一组固定的选项，防止写错
 from core.limits import MICROCOMPACT_TOOL_OUTPUT_CHARS  # 【2026-11-09 第 3 批】L3 二次瘦身目标字符数
@@ -586,10 +587,10 @@ class HistoryManager(BaseHistoryManager):
         current_messages = self.messages_history[-1]  # 拿到当前这一页
 
         if len(current_messages) <= 1:  # 只有 1 条或更少，删了就没内容了
-            return "无法裁剪：消息数量太少。"  # 返回一句"删不了"
+            return ToolFailure("无法裁剪：消息数量太少。")  # 返回一句"删不了"
 
         if len(current_messages) < crop_amount + 2:  # 要删的数量太大，剩下的不够
-            return "无法裁剪：裁剪数量无效（要删的比剩下的还多）。"
+            return ToolFailure("无法裁剪：裁剪数量无效（要删的比剩下的还多）。")
 
         # find the latest user message index
         latest_user_index = -1  # 先假设"没找到用户消息"，用 -1 表示
@@ -601,7 +602,7 @@ class HistoryManager(BaseHistoryManager):
                 break  # 找到就停（从后往前找，找到的就是最新的那条）
 
         if latest_user_index == -1:  # 一条用户消息都没找到
-            return "无法裁剪：没有找到任何用户消息。"
+            return ToolFailure("无法裁剪：没有找到任何用户消息。")
 
         # ensure not to crop the latest user input message
         if crop_direction == Crop_Direction.TOP:  # 如果是从头删
@@ -610,7 +611,7 @@ class HistoryManager(BaseHistoryManager):
             max_crop_amount = len(current_messages) - latest_user_index - 1  # 最多只能删到"最新用户消息"之后
 
         if crop_amount > max_crop_amount:  # 想删的比允许的还多
-            return "无法裁剪：不能删掉用户最新说的那条消息。"  # 拒绝，保护用户最新输入
+            return ToolFailure("无法裁剪：不能删掉用户最新说的那条消息。")  # 拒绝，保护用户最新输入
 
         note_messages = [make_note_message(note)] if note and note.strip() else []
         # 【第 9 轮】把摘要包成消息，插到"被删掉的那一段"原来的位置

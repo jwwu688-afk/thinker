@@ -79,22 +79,6 @@ MAX_REASON_CHARS = 1000
 MAX_ERROR_REPORTS = 3
 
 
-class HookBlocked(Exception):
-    """PreToolUse 拒绝执行时抛这个（第 32 轮新增）
-
-    为什么用异常而不是返回标记值：
-      并发路径（_execute_tools_parallel）里每条工具调用都在自己的协程里跑，
-      抛异常能天然做到"只中断这一条、其他条照常完成"；
-      返回标记值的话，调用方还得在每个地方额外判断一次返回值类型。
-      异常最终会被现有的 `except Exception` 兜住，变成一条工具失败消息给模型——
-      整条链路不用新增任何消息类型。
-    """
-
-    def __init__(self, reason: str):
-        super().__init__(reason)
-        self.reason = reason
-
-
 @dataclass
 class HookSpec:
     """一条 hook 配置（settings.json 里 hooks 数组里的一个 handler）"""

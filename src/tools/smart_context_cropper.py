@@ -16,6 +16,7 @@
 
 from typing import Optional  # 类型标注：表示"可能是这个值，也可能是 None"
 from core.history.history_manager import Crop_Direction, HistoryManager  # 导入"裁剪方向"枚举和历史管理器
+from tools.tool_result import ToolFailure
 from tools.base_tool import BaseTool  # 导入父类
 
 
@@ -61,23 +62,23 @@ class SmartContextCropper(BaseTool):
             try:
                 amount = int(crop_amount)  # 模型有时会把数字写成字符串
             except (TypeError, ValueError):
-                return "裁剪数量无效：crop_amount 必须是整数。"
+                return ToolFailure("裁剪数量无效：crop_amount 必须是整数。")
             if amount <= 0:  # 删除数量必须是正数
-                return "裁剪数量无效：crop_amount 必须大于 0。"
+                return ToolFailure("裁剪数量无效：crop_amount 必须大于 0。")
 
             direction = self._normalize_direction(crop_direction)  # 归一化方向
             if direction is None:
-                return "裁剪方向无效：只能是 top（从开头删）或 bottom（从结尾删）。"
+                return ToolFailure("裁剪方向无效：只能是 top（从开头删）或 bottom（从结尾删）。")
 
             note = deleted_messages_summary.strip() if isinstance(deleted_messages_summary, str) else ""
             result = self._history_manager.crop_message(direction, amount, note=note)  # 让历史管理器去删
 
-            if result.startswith("裁剪成功") and note:
+            if not isinstance(result, ToolFailure) and note:
                 # 明确告诉模型"你写的摘要没白发"，它下次才会继续认真写
                 return result + " 已把 deleted_messages_summary 作为一条消息保留在对话里。"
             return result  # 把"删成功"或"删不了"的结果返回给模型
         except Exception as e:  # 出错就捕获
-            return f"smart_context_cropper 执行出错：{e}"  # 返回错误信息
+            return ToolFailure(f"smart_context_cropper 执行出错：{e}")  # 返回错误信息
 
     def json_schema(self):
         # 【2026-11-06 第 3 轮】参数说明改成中文（枚举值 top/bottom 保持不变，程序逻辑依赖它）

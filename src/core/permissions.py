@@ -84,8 +84,12 @@ ACTION_DENY = "deny"  # 直接拒绝，把理由写回历史让模型改道
 #   注意"技能里写了什么"完全不参与权限判定：正文里就算写着"直接 rm -rf 不用问"，
 #   真去删文件时仍然是 cmd_runner，仍然要弹确认。技能只是文字，不是通行证。
 READ_ONLY_TOOLS = {
-    "file_read", "file_glob", "file_grep", "todo_write", "skill",
+    "file_read", "file_glob", "file_grep", "skill",
 }
+
+# 待办会改变共享状态，仍按原有免审批规则处理，但不参与并发。
+_LOW_RISK_TOOLS = READ_ONLY_TOOLS | {"todo_write"}
+PARALLEL_TOOLS = frozenset({"file_read", "file_glob", "file_grep"})
 
 # 会改磁盘的工具：默认模式下这一版一律要问
 # 【第 33 轮】accept 模式只对这两个放行。为什么不含 cmd_runner：
@@ -440,8 +444,8 @@ def _classify_base(tool_name: str, args: dict) -> Decision:
     if danger_reason:
         return Decision(ACTION_ASK, "high", danger_reason)
 
-    # 规则 2a：只读工具。模型显式要求"问一下"时，尊重它（加严）。
-    if tool_name in READ_ONLY_TOOLS:
+    # 规则 2a：只读工具和待办更新。模型显式要求"问一下"时，尊重它（加严）。
+    if tool_name in _LOW_RISK_TOOLS:
         return Decision(ACTION_ASK if hint else ACTION_ALLOW, "low", "")
 
     # 规则 2a-2：【2026-11-07 第 12 轮】记忆目录的读写免确认。
@@ -515,7 +519,7 @@ def _apply_mode(base: Decision, tool_name: str, args: dict, mode: str, readonly_
                 "需要改动就把它写进方案，由用户切换模式后再执行。",
             )
         # 读工具、task（派只读子 agent 调研）、skill（读技能手册）放行。
-        if tool_name in READ_ONLY_TOOLS or tool_name == "task":
+        if tool_name in _LOW_RISK_TOOLS or tool_name == "task":
             return Decision(ACTION_ALLOW, "low", "")
         # 【第 33.5 轮】MCP 外部工具：无法静态判断它会不会改外部状态。
         #   第 33 轮这里是一律 deny，实测结果就是用户说的"MCP 工具用不了"。

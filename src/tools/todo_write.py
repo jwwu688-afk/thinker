@@ -14,6 +14,7 @@
 # =============================================================================
 
 import json  # json 库：把待办清单转成格式化的文字，方便模型读
+from tools.tool_result import ToolFailure
 from tools.base_tool import BaseTool  # 导入父类
 from ui.ui_manager import UIManager  # 导入界面管理器，用来把清单漂亮地打印出来
 
@@ -34,25 +35,27 @@ class TodoWrite(BaseTool):
         # todos 是一个列表，每一项长这样：
         #   {"content": "写一个函数", "status": "pending", "id": "1"}
         if not todos:  # 如果没传清单（空列表或 None）
-            return "没有提供任何待办事项（todos 为空）。"
+            return ToolFailure("没有提供任何待办事项（todos 为空）。")
 
         # Validate todos type
         if not isinstance(todos, list):  # isinstance 用来检查"这是不是某种类型"
             # 模型有时会把 list 写成字符串，这里要拦住并告诉它错在哪
-            return f"参数类型错误：todos 应该是列表，实际收到的是 {type(todos).__name__}。收到的内容：{todos}"
+            return ToolFailure(f"参数类型错误：todos 应该是列表，实际收到的是 {type(todos).__name__}。收到的内容：{todos}")
 
         for i, todo in enumerate(todos):  # 逐项检查
             if not isinstance(todo, dict):  # 每一项必须是字典
-                return f"第 {i} 项的类型错误：每一项应该是对象，实际收到的是 {type(todo).__name__}。收到的内容：{todos}"
+                return ToolFailure(f"第 {i} 项的类型错误：每一项应该是对象，实际收到的是 {type(todo).__name__}。收到的内容：{todos}")
 
             required_fields = ['content', 'status', 'id']  # 三个必填字段
             for field in required_fields:  # 逐个检查有没有漏
                 if field not in todo:  # 如果缺了某个字段
-                    return f"第 {i} 项缺少必填字段 '{field}'。收到的内容：{todos}"
+                    return ToolFailure(f"第 {i} 项缺少必填字段 '{field}'。收到的内容：{todos}")
 
             if todo['status'] not in ['pending', 'in_progress', 'completed']:  # 状态只能是这三种
-                return (f"第 {i} 项的状态 '{todo['status']}' 无效。"
-                        f"只能是 pending（未开始）、in_progress（进行中）、completed（已完成）之一。收到的内容：{todos}")
+                return ToolFailure(
+                    f"第 {i} 项的状态 '{todo['status']}' 无效。"
+                    f"只能是 pending（未开始）、in_progress（进行中）、completed（已完成）之一。收到的内容：{todos}"
+                )
 
         self.todos = todos  # 校验通过，用新清单整个替换旧的（注意：是整体替换，不是增量修改）
 

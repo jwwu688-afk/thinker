@@ -38,7 +38,7 @@ docs/优化记录/    每轮改动的详细记录
 thinker
 
 # 验证：全部离线（不联网、不消耗模型额度）
-#   38 个 Python 脚本一条命令跑完，末尾给"通过 / 假绿 / 失败"汇总和失败清单；
+#   39 个 Python 脚本一条命令跑完，末尾给"通过 / 假绿 / 失败"汇总和失败清单；
 #   --list 只看会跑哪些，-k 关键字 只跑匹配的。单项调试仍可直接 python test/xxx.py。
 python test/run_all.py
 python -m compileall -q src
@@ -137,7 +137,7 @@ argument-hint: [文件路径]
 - **注释用中文，解释"为什么"而不是"是什么"**。这是项目最重要的风格，每个非平凡的决定都要写清背景和踩过的坑。
 - 每个文件顶部有一段 `# =====` 包围的说明，讲这个文件在整体里负责什么。
 - 改动涉及行为时，注释里标注轮次，例如 `【2026-11-07 第 11 轮】`，方便对照 `docs/优化记录/`。
-- 自动化测试分两块：`test/` 下 38 个离线 Python 脚本（一条命令 `python test/run_all.py` 跑完并汇总，失败返回非 0），以及 `demo/plane/test/game.test.js`（Node 逻辑，要 `node`）。它们**都不联网、不消耗模型额度**——这是硬要求，因为跑一次回归就烧一次钱的话，没人会跑。**需要真调模型**的验证脚本不要提交进仓库，放到 `D:/workbuddy/` 下的临时目录里自测。
+- 自动化测试分两块：`test/` 下 39 个离线 Python 脚本（一条命令 `python test/run_all.py` 跑完并汇总，失败返回非 0），以及 `demo/plane/test/game.test.js`（Node 逻辑，要 `node`）。它们**都不联网、不消耗模型额度**——这是硬要求，因为跑一次回归就烧一次钱的话，没人会跑。**需要真调模型**的验证脚本不要提交进仓库，放到 `D:/workbuddy/` 下的临时目录里自测。
 - **MCP 配置的路径只有一个真源**：`tools/mcp_config.resolve_config_path()`。运行时（`MCPClient`）和命令行（`thinker mcp`）都调它。不要在别处再拼 `~/.thinker/mcp.json`，否则会出现"命令写进 A、程序读 B"。
 - **改配置用"严格读"，运行时用"容错读"，两者不要合并**：`mcp_config.load_config_dict()` 读不懂就抛错（保证不会把用户文件写坏）；`server_config.MCPConfig` 坏一条跳一条（保证程序能启动）。目标不同，混在一起两边都会做错。
 - 界面上的符号和颜色只能从 `ui/theme.py` 取，不要在各处硬编码。
@@ -198,7 +198,7 @@ print(f'有效行 {total}，注释 {c+doc}，占比 {(c+doc)/total:.0%}')
 
 ## 已知的坑
 
-- **hook 的四个挂点集中在 `conversation.py` 的 `_run_session_start_hooks` / `_pre_tool_hooks` / `_post_tool_hooks` / `_run_session_end_hooks`**：加新事件时也放这里，别散到各处。`PreToolUse` 必须在**权限确认之前**跑（被 hook 拦下的调用不该让用户先点一次同意）；批量路径的每条在 `_execute_tools_parallel.run_one` 里单独过，因为收集批次时只判断了"能不能并发"，没跑 hook。
+- **工具调用统一由 `Conversation._execute_tool` 执行**。单项和合批都先跑 `PreToolUse`，再检查子任务权限、模式和人工审批。只有 `ToolResult.status` 为 `success` 才跑 `PostToolUse`。添加工具时分别评估审批规则和并发安全性，只有 `PARALLEL_TOOLS` 里的文件查询可以合批。
 - **hook 只读用户级 `~/.thinker/settings.json`**：项目级配置会被刻意忽略（克隆仓库即可执行 shell 的风险）。别顺手"补上"项目级支持，除非同时做内容哈希批准。
 - **hook 的输出解码要平台分支**：Windows 上 `cmd` 内建命令按控制台代码页（cp936）输出，而 `locale.getpreferredencoding()` 在本机返回 `utf-8`，直接用它会解出一串问号。`_decode_output()` 里先严格 UTF-8、失败再 `oem`/`mbcs`，改这块前先看测试里那条 `cmd echo 的中文正常`。
 - `mcp` 库 1.x 用 `inputSchema`、2.x 用 `input_schema`，`McpTool` 里做了双向回退，改这块要同时考虑两个版本。

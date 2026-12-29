@@ -11,7 +11,9 @@
 # =============================================================================
 
 import asyncio  # 用来创建"后台任务"（连 MCP 服务器比较慢，不能卡住启动）
+import json
 import sys  # 【2026-11-18】超时提示走 stderr，不混进正常输出
+from tools.tool_result import ToolFailure, ToolResult
 from tools.cmd_runner import CmdRunner  # 导入命令执行工具
 from tools.file_tools import FileRead, FileWrite, FileEdit, FileGlob, FileGrep  # 【第 8 轮】五个文件专用工具
 from tools.mcp_tool import McpTool  # 导入"MCP 工具包装器"（把外部工具包成我们能用的样子）
@@ -257,35 +259,25 @@ class ToolManager:
             descriptions.append(tool_instance.json_schema())  # 取它的"自我介绍"，加进清单
         return descriptions  # 返回清单
 
-    async def run_tool(self, tool_name, **kwargs):
-        """执行一个工具，出错直接往上抛（2026-11-07 第 13.1 轮）
+    @staticmethod
+    def parse_arguments(raw):
+        """参数错误只影响该调用。保留错误给调度层按原顺序回填。"""
+        try:
+            args = json.loads(raw)
+            if not isinstance(args, dict):
+                raise ValueError(f"实际类型为 {type(args).__name__}")
+        except (ValueError, TypeError, RecursionError) as exc:
+            return ToolFailure(f"工具参数必须是合法的 JSON 对象（{exc}）。请检查参数后重试。")
+        return args
 
-        【改前】这里套了一层 try/except，把任何异常都转成一句
-        "运行工具 'xxx' 时出错：……" 返回。看着"更稳"，实际有三个问题：
-
-          1. 调用方 `Conversation._execute_tool` 自己也有一层 try/except，
-             但异常在这里就被吞掉了，那一层永远走不到 —— 它写好的失败分支是死代码。
-          2. **界面永远显示成功**：`_execute_tool` 只有进了 except 才会传
-             `success=False`，所以哪怕工具炸了，用户看到的仍是绿色的成功结果。
-          3. 模型拿到的只有一句"出错"，没有异常类型，很难判断该换参数还是换工具。
-
-        这个项目是教学向的，"工具失败 = 给模型一条失败消息"是主线之一
-        （见 `Conversation._execute_tool` 的注释），而这层吞异常恰好把主线掩盖了。
-
-        【改后】这里只负责"找工具 → 调用"，不负责兜错：
-          - 异常交给 `Conversation._execute_tool` 统一处理，
-            它会同时做两件事：界面标红 + 把失败原因写进历史让模型自我纠正；
-          - 找不到工具抛 KeyError 而不是返回一句中文，理由同上——
-            调用方需要知道"这是失败"，而不是拿到一句长得像正常结果的话。
-
-        **kwargs 表示"可以接收任意多个命名参数"，会打包成一个字典传下去。
-        """
+    async def run_tool(self, tool_name, **kwargs) -> ToolResult:
+        """规范化工具返回值。查找和执行异常由会话统一转换为失败回执。"""
         tool = self.tools.get(tool_name)  # 按名字找工具，找不到返回 None
         if tool is None:  # 找不到就直接抛，不再伪装成"正常结果"
             available = "、".join(sorted(self.tools)) or "（无）"
             # 把可用清单带回给模型：它下次就会照着清单挑，而不是继续猜名字
             raise KeyError(f"找不到工具 '{tool_name}'。当前可用：{available}")
-        return await tool.act(**kwargs)  # 把参数拆开交给它，等它干完返回结果
+        return ToolResult.from_output(await tool.act(**kwargs))
 
     def get_tool_status(self, tool_name):
         # 查某个工具的"状态"（目前只有 todo_write 用得上，用来生成提醒文字）

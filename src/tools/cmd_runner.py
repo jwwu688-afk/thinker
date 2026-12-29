@@ -20,7 +20,8 @@ import locale  # locale 库：用来猜当前系统的默认文字编码（中�
 import re  # 【第 15.3 轮】识别"用 shell 做文件查找"的命令，见 _FILE_SEARCH_PATTERNS
 import sys  # sys 库：这里只用来判断"当前是不是 Windows"（决定用哪种方式杀进程）
 from core.limits import MAX_TOOL_OUTPUT_CHARS  # 【第 9 轮】输出上限统一到一处，不再各写一个数
-from tools.base_tool import BaseTool  # 导入父类
+from tools.base_tool import BaseTool
+from tools.tool_result import ToolFailure, ToolResult
 
 
 # 【2026-11-06 优化】下面三个常量是这轮新增的，把"魔法数字"集中到一处，改的时候只改这里
@@ -110,8 +111,8 @@ class CmdRunner(BaseTool):
           只是让它在下一轮看见"这件事有专用工具"。
         """
         result = await self._execute(command, timeout)
-        if command and self._looks_like_file_search(command):
-            return result + _FILE_SEARCH_HINT
+        if isinstance(command, str) and command and self._looks_like_file_search(command):
+            return result.with_note(_FILE_SEARCH_HINT)
         return result
 
     @staticmethod
@@ -128,7 +129,7 @@ class CmdRunner(BaseTool):
     async def _execute(self, command="", timeout=DEFAULT_TIMEOUT):
         # 真正的执行入口。command 是要跑的命令，timeout 是最多等几秒
         if not command:  # 如果命令是空的
-            return "没有提供任何命令。请把要执行的命令放进 command 参数。"  # 直接告诉他"你没给命令"
+            return ToolFailure("没有提供任何命令。请把要执行的命令放进 command 参数。")  # 直接告诉他"你没给命令"
 
         # 【2026-11-06 优化】对 timeout 做"清洗"：模型有时候会传字符串、负数或者巨大的数
         try:
@@ -137,6 +138,7 @@ class CmdRunner(BaseTool):
             timeout = DEFAULT_TIMEOUT  # 就用默认值
         timeout = max(1.0, min(timeout, MAX_TIMEOUT))  # 夹在 1 秒到 10 分钟之间
 
+        process = None
         try:  # 试：跑命令
             # 【2026-11-06 优化】原来用的是同步的 subprocess.run，
             # 命令一跑起来整个程序（包括正在刷新的界面）都会卡住。
@@ -168,7 +170,7 @@ class CmdRunner(BaseTool):
                 # 杀完之后管道会关闭，读取 task 会自己结束；给 3 秒收尾时间，
                 # 收不回来就取消（极端情况：有个杀不掉的孙进程还攥着管道句柄）。
                 await self._drain_readers((stdout_task, stderr_task))
-                return f"命令执行超时：等了 {timeout:g} 秒仍未结束，进程已被强制终止。"  # 告诉模型"超时了"
+                return ToolFailure(f"命令执行超时：等了 {timeout:g} 秒仍未结束，已请求终止进程。")  # 告诉模型"超时了"
 
             # 进程已退出，管道随后关闭；等两个读取 task 跑完（通常此刻已接近 EOF）。
             # return_exceptions=True：某个流读挂了（比如传输层提前关闭）不炸整个工具，
@@ -177,19 +179,29 @@ class CmdRunner(BaseTool):
             stdout = self._decode_captured(results[0])  # 标准输出 → 文字（超出预算的中间部分有省略标记）
             stderr = self._decode_captured(results[1])  # 错误输出 → 文字
 
-            if process.returncode == 0:  # returncode 是"退出码"，0 表示成功（这是命令行世界的约定）
-                if stdout.strip():  # 如果标准输出（正常结果）去掉空白后还有内容
-                    return self._truncate(stdout)  # 就返回结果（超出上下文预算时按字符再截一道，兜底）
-                else:  # 命令成功了但什么都没输出
-                    return "命令执行成功，但没有产生任何输出。"  # 告诉他"跑成功了，但没输出"
-            else:  # 退出码不是 0，说明命令出错了
-                if stderr.strip():  # 有错误输出
-                    return self._truncate(f"命令执行失败。错误输出：\n{stderr}")  # 把错误输出返回给模型
-                # 【2026-11-06 优化】有时候命令失败但错误输出是空的，
-                # 原来会返回 "Error: "（什么信息都没有），模型完全不知道发生了什么。
-                return f"命令执行失败，退出码 {process.returncode}，没有任何错误输出。"  # 至少告诉他退出码
-        except Exception as e:  # 其他任何意外
-            return f"cmd_runner 工具执行时发生异常：{str(e)}"  # 返回错误信息
+            # 非零退出可能只是搜索无匹配。记录进程事实，交给调用方解释业务含义。
+            code = process.returncode
+            parts = []
+            if code != 0:
+                parts.append(f"命令退出码 {code}")
+            if stdout:
+                parts.append(self._truncate(stdout))
+            if stderr:
+                parts.append("标准错误：\n" + self._truncate(stderr))
+            errors = [str(item) for item in results if isinstance(item, Exception)]
+            if errors:
+                parts.append("命令输出读取失败：" + "；".join(errors))
+            text = "\n".join(parts) or "命令执行成功，但没有产生任何输出。"
+            return ToolResult(text, "failed" if code != 0 or errors else "success",
+                              exit_code=code, stdout=stdout, stderr=stderr)
+        except asyncio.CancelledError:
+            if process is not None:
+                if process.returncode is None:
+                    await self._kill_process_tree(process)
+                await self._drain_readers((stdout_task, stderr_task))
+            raise
+        except Exception as e:
+            return ToolFailure(f"cmd_runner 工具执行时发生异常：{e}")
 
     @staticmethod
     async def _read_stream(stream) -> tuple:

@@ -19,6 +19,7 @@
 #   现在：示例删除、类型表动态生成、类型不对时返回可用清单。
 # =============================================================================
 
+from tools.tool_result import ToolFailure
 from tools.base_tool import BaseTool  # 导入父类
 from tools.subagent.agent_spec import MAX_DESCRIPTION_CHARS  # 【第 18 轮】说明书里描述的长度上限
 from tools.subagent.subagent_manager import SubagentManager  # 导入"子 agent 人设管理器"
@@ -42,9 +43,9 @@ class Task(BaseTool):
         # prompt：详细的活儿说明书（子 agent 真正看的是这个）
         # subagent_type：要哪种类型的子 agent（用 list_types() 取当前登记了哪些）
         if len(prompt) == 0:  # 如果说明书是空的
-            return "任务说明（prompt）为空，请把要交给子 agent 的详细说明写进 prompt 参数。"
+            return ToolFailure("任务说明（prompt）为空，请把要交给子 agent 的详细说明写进 prompt 参数。")
         if len(subagent_type) == 0:  # 如果没指定类型
-            return self._unknown_type_message("")  # 统一走"类型不对"的提示
+            return ToolFailure(self._unknown_type_message(""))  # 统一走"类型不对"的提示
 
         # 【2026-11-06 第 8.1 轮新增】先校验类型是否存在。
         #   原来的做法是让 get_subagent_prompt() 抛 ValueError，
@@ -53,7 +54,7 @@ class Task(BaseTool):
         #   模型看不到"那到底有哪些可选"，多半会再猜一个类型继续撞。
         #   现在直接把可用清单交回去，它能立刻改对。
         if subagent_type not in self._subagent_manager.list_types():
-            return self._unknown_type_message(subagent_type)
+            return ToolFailure(self._unknown_type_message(subagent_type))
 
         from core.conversation import Conversation
         # 注意：这行 import 写在函数内部而不是文件开头，是为了避免"循环导入"。
@@ -65,14 +66,11 @@ class Task(BaseTool):
         # First gate: Conversation._get_available_tools() hides `task` from its schema.
         # 翻译：这是第二道闸门。第一道闸门是"清单里不给它这个选项"，这里是"就算它硬要调也拦住"。
         if conversation.is_subagent:  # 如果我现在本身就是个子 agent
-            return ("task 工具只对主 agent 开放。"
-                    "子 agent 必须自己完成分配给它的任务并汇报结果，不要再往下派活。")
-            # 返回一句拒绝的话，让模型知道"你不能再往下派活了，自己干"
+            return ToolFailure(
+                "task 工具只对主 agent 开放。"
+                "子 agent 必须自己完成分配给它的任务并汇报结果，不要再往下派活。"
+            )
 
-        # Set only when we are really going to work: keeps the flag False on the
-        # refusal path above.
-        # 翻译：只有确实要开工了才把这盏灯点亮，上面被拒绝的那条路上它还保持 False
-        self._has_initialized_task = True  # 标记"正在跑子任务"
         spec = self._subagent_manager.get_spec(subagent_type)
         # 【第 18 轮】把 spec 一并交给 start_task：它除了人设，还带着工具白名单和模型。
         #   只传 prompt 的话，这两样就带不进子 agent 那一页，白名单和模型覆盖都不会生效。
@@ -84,13 +82,13 @@ class Task(BaseTool):
         # 在界面上提示一下"我把活派给谁了、它有什么权限、活是什么"。
         #   为什么要显示工具和模型：用户能一眼看出"这次派活会不会弹审批"
         #   （只读工具免审批）以及"会不会花大模型的钱"。
-        response = await conversation.start_task(agent=spec, user_input=prompt)
-        # 让对话总管新开一页，跑完这个任务，把最终答复拿回来
-        #   system prompt 由 start_task 用 agent_spec.build_system_prompt() 拼，
-        #   这里不再自己拼一遍（两处拼会不一致）。
-        # 让对话总管新开一页，跑完这个任务，把最终答复拿回来
-
-        self._has_initialized_task = False  # 灯灭掉，表示子任务结束了
+        self._has_initialized_task = True
+        try:
+            response = await conversation.start_task(agent=spec, user_input=prompt)
+        finally:
+            self._has_initialized_task = False
+        if isinstance(response, ToolFailure):
+            return response
         return f"任务已结束，子 agent 的汇报如下：\n{response}"  # 把结果包一层，交回给主 agent
 
     def _unknown_type_message(self, subagent_type: str) -> str:

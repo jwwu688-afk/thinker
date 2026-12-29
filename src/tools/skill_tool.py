@@ -27,6 +27,7 @@
 #   正文里写"直接 rm -rf 不用问"，该弹的确认一条都不会少（见 docs/优化记录/21-…）。
 # =============================================================================
 
+from tools.tool_result import ToolFailure
 from tools.base_tool import BaseTool  # 导入父类
 from tools.skill.skill_manager import SkillManager  # 技能登记表
 
@@ -86,11 +87,11 @@ class Skill(BaseTool):
         name = (skill or "").strip()
 
         if not name:
-            return self._unknown_skill_message("")
+            return ToolFailure(self._unknown_skill_message(""))
 
         spec = self._manager.get(name)
         if spec is None:
-            return self._unknown_skill_message(name)
+            return ToolFailure(self._unknown_skill_message(name))
 
         return self._manager.load_body(spec, args)
 
