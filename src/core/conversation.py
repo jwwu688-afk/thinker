@@ -45,7 +45,7 @@ from core.modes import (
 from core.permissions import ACTION_ALLOW, READ_ONLY_TOOLS, classify  # 【第 9 轮】权限判定集中到 core/permissions.py
 from core.prompt.prompt_manager import PromptManager  # 导入提示词管理器：负责生成"系统提示词"
 from core.prompt.reminder import get_reminder  # 导入函数：生成一段"提醒模型去看 todo"的文字
-from core.session import SessionStore, load_messages_for_resume  # 【第 13 轮】会话持久化
+from core.session import SessionStore  # 【第 13 轮】会话持久化
 from core.stream_pump import StreamInterrupted, iter_stream_with_esc  # 【第 18.7 轮】Esc 在等待首字节时也能打断
 from tools.file_tools import FileSaveFailure, partial_read_for
 from tools.tool_manager import ToolManager  # 导入工具管理器：负责注册工具、执行工具
@@ -446,11 +446,14 @@ class Conversation:
         #   而且子 agent 运行的前提是主对话已经有用户消息了。
         session = getattr(self, "_session", None)
         if session is None and not self.is_subagent and message.get("role") != "system":
-            self._session = SessionStore.create(
-                cwd=os.getcwd(),
-                model=getattr(self._api_client, "model", "") or "",
-                messages=self.messages,  # 当前这页全部消息（含本条），一次补写
-            )
+            try:
+                self._session = SessionStore.create(
+                    cwd=os.getcwd(),
+                    model=getattr(self._api_client, "model", "") or "",
+                    messages=self.messages,
+                )
+            except (OSError, ValueError) as exc:
+                self._ui_manager.print_warning(f"无法新建会话存档：{exc}。对话仍在内存中，下条消息将重试。")
             return  # 这条消息已经随 create 写进去了，再 append 就重复了
         # 【第 13 轮】用 getattr 兜底而不是直接 self._session：
         #   单例的 __init__ 只在第一次执行，某些测试/子 agent 场景下对象是先 __new__ 出来的，
@@ -500,11 +503,11 @@ class Conversation:
           恢复时把从文件读出来的消息再写回同一个文件，等于每条都存两遍，
           文件会越滚越大。直接替换列表就绕过了这条路径。
         """
-        restored = load_messages_for_resume(path)  # 丢掉旧 system，只取对话本身
-        system_message = self.build_system_message()  # 用今天的日期/目录/记忆重新生成
-        self._history_manager.messages_history[-1] = [system_message] + restored
-        estimated = self._history_manager.seed_usage_from_messages([system_message] + restored)
-        self._session = SessionStore(path)  # 之后的每条新消息继续写进这个文件
+        store, restored = SessionStore.open_for_resume(path)
+        messages = [self.build_system_message()] + restored
+        estimated = self._history_manager.seed_usage_from_messages(messages)
+        self._history_manager.messages_history[-1] = messages
+        self._session = store
         return len(restored), estimated
 
     def reset_conversation(self):
@@ -880,8 +883,6 @@ class Conversation:
         # Initialize with system message
         # 【第 14 轮】改成调用 build_system_message()：恢复会话、/resume 切会话也要造它，
         #   三处共用一份，包装结构变了才不用改三遍。
-        system_message = self.build_system_message()
-
         # 【第 13 轮】建立会话存储。
         #   恢复时直接续写**原来那个文件**，而不是新建一个——这样一次对话
         #   从头到尾都在同一个 JSONL 里，翻起来是连续的，也不会重复存旧消息。
@@ -904,7 +905,7 @@ class Conversation:
             #   （日期/目录会变），落盘的意义只在"文件格式上有这一行"，
             #   那件事由懒创建时的 messages=self.messages 一次性补齐。
             self._session = None
-            self.add_message(system_message)  # 把系统提示词放进消息列表（永远排在最前面）
+            self.add_message(self.build_system_message())  # 把系统提示词放进消息列表（永远排在最前面）
 
         # 【第 14 轮】走 _read_user_input：斜杠命令在这里被截下，不进历史、不发模型
         user_input = await self._read_user_input()

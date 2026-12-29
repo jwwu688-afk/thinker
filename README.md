@@ -82,7 +82,7 @@ Thinker 跑在终端里，能读代码、改文件、执行命令、自己决定
 | **五层上下文压缩** | 从"零成本剪枝"到"调模型摘要"分五档，压力越大手段越重，绝大多数情况不花额外 token |
 | **项目记忆** | `THINKER.md`（人写，全文注入）+ `MEMORY.md`（模型自己写，注入索引），支持全局/项目/父目录分层 |
 | **技能** | `.thinker/skills/` 下的操作手册：描述常驻、正文按需加载；由模型自己判断何时调用，**不占用斜杠命令** |
-| **会话持久化** | 每条消息即时落盘 JSONL，Ctrl+C 也不丢；`--continue` 接上次，`/resume` 挑历史 |
+| **会话持久化** | 逐条追加 JSONL，写入失败时显示警告；`--continue` 接上次，`/resume` 挑历史 |
 | **随时打断** | Esc 打断当前生成，不用杀进程 |
 | **斜杠命令** | 12 条本地命令（`/cost` `/memory` `/resume` `/mode` …），不发给模型、不占上下文、不计费；技能不占名额 |
 | **Tab 补全** | 输入 `/` 后按 Tab 补全命令名 |
@@ -528,7 +528,7 @@ thinker mcp add duckduckgo -e HTTPS_PROXY=http://127.0.0.1:7890 -- C:/tools/duck
 │   ├── ui/                     # 显示与输入（theme 管配色符号，见 ui/README.md）
 │   └── mcp_servers/            # 示例 MCP 服务器（weather / calculator）
 ├── demo/plane/                 # 用 Thinker 写的浏览器小游戏（零依赖，含 Node 逻辑回归）
-├── test/                       # 37 个脚本式回归（不是 pytest）：压缩 / mcp / hooks / 模式 / 技能 / 会话 / 清理
+├── test/                       # 38 个脚本式回归（不是 pytest）：压缩 / mcp / hooks / 模式 / 技能 / 会话 / 清理
 ├── docs/
 │   ├── ROADMAP.md              # 还有什么没做、为什么这么排
 │   └── 优化记录/                # 49 份逐轮改动记录（含根因分析）
@@ -544,7 +544,7 @@ thinker mcp add duckduckgo -e HTTPS_PROXY=http://127.0.0.1:7890 -- C:/tools/duck
 
 ## 验证
 
-`test/` 下现在有 **37 个脚本**（都不是 pytest，直接 `python test/xxx.py`，靠打印的 ✓ 和退出码判定结果）。**全部可跑、全部离线**——不联网、不消耗模型额度。
+`test/` 下现在有 **38 个脚本**（都不是 pytest，直接 `python test/xxx.py`，靠打印的 ✓ 和退出码判定结果）。**全部可跑、全部离线**——不联网、不消耗模型额度。
 
 一条命令跑完全部，末尾给汇总：
 
@@ -706,7 +706,7 @@ Windows 控制台的老坑，已在第 16.2 轮整行自管重做。若仍异常
 | 路径 | 内容 |
 |---|---|
 | `~/.thinker/sessions/*.jsonl` | 会话存档，一行一条消息，可直接 `tail` 看 |
-| `~/.thinker/sessions/*.jsonl.gz` | 被 `/clean` 归档的旧会话（gzip 后通常只剩 8%~15%；`/resume` 选中它会自动解压回来） |
+| `~/.thinker/sessions/*.jsonl.gz` | 被 `/clean` 归档的旧会话（gzip 后通常只剩 8%~15%；`--continue` 和 `/resume` 都会先验证并解压） |
 | `~/.thinker/projects/<项目slug>/memory/` | 模型自己写的记忆（`MEMORY.md` + 条目） |
 | `~/.thinker/skills/`、`<项目>/.thinker/skills/` | 技能（操作手册）；同名时项目版本生效 |
 | `~/.thinker/THINKER.md` | 全局记忆（不自动创建，要就自己建） |
@@ -715,6 +715,10 @@ Windows 控制台的老坑，已在第 16.2 轮整行自管重做。若仍异常
 | `<仓库>/.env` | 密钥与配置（已被 `.gitignore` 排除） |
 
 全部在**本机**，不上传、不同步。删掉 `~/.thinker/` 就等于重置所有会话与记忆。
+
+**恢复与续写**。两个入口共用可写恢复流程。归档损坏或已有同名文件时，Thinker 会保留原件并提示原因。`/resume` 失败后继续当前对话，`--continue` 选中存档后恢复失败则退出。普通 JSONL 末尾若有未写完的内容，下一条消息会另起一行，旧记录原样保留。
+
+**清理范围**。`/clean` 会排除当前会话，执行前再次检查候选文件，跳过确认期间发生变化的文件。
 
 会话文件**只增不减**，攒久了会占地方（一个长会话能到 1.5 MB）。用 `/clean` 处理：它会先报"共几个、占多少、几个超过 30 天没动过"，再让你选压缩归档还是删除。压缩是默认项——JSONL 是纯文本，压完通常只剩一成，数据一条不丢。
 

@@ -50,13 +50,15 @@ import os  # 取当前工作目录，写进 header
 import secrets  # 生成会话 id 的随机后缀，避免同一秒内开两个会话撞名
 import sys  # 【第 14.2 轮】序列化失败时把警告写到 stderr，不打断正文显示
 import time  # 记录每条消息的写入时刻（浮点秒，比字符串省事）
+import tempfile
+import zlib
 from datetime import datetime  # 生成可读的会话 id（年月日-时分秒）
 from pathlib import Path  # 路径操作
-from typing import Dict, List, Optional, Tuple  # 类型标注（兼容 Python 3.8，不能用 list[str] 写法）
+from typing import List, Optional, Tuple  # 类型标注（兼容 Python 3.8，不能用 list[str] 写法）
 
 # 【2026-12-26 第 37 轮】恢复时补齐"有工具请求、没工具结果"的悬空调用。
 #   为什么在 session.py 里 import 而不是在 Conversation 里修：
-#     load_messages_for_resume 是所有恢复路径（--continue、/resume）的必经出口，
+#     _resume_view 是列表预览和恢复路径（--continue、/resume）的共用出口，
 #     在这里修一次，调用方不用各自记得再修；请求前还会再兜一次（防运行中中断）。
 from core.message_repair import repair_dangling_tool_calls
 
@@ -124,6 +126,52 @@ def _now_iso() -> str:
 # =============================================================================
 # 三、核心：一个会话文件的读写句柄
 # =============================================================================
+
+class SessionRestoreError(OSError):
+    """无法取得可安全续写的会话。调用方必须保留当前对话。"""
+
+
+def _version(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _check_source(path, expected):
+    if path.is_symlink() or _version(path.stat()) != expected:
+        raise OSError("文件已变化或为符号链接，请重新检查。")
+
+
+def _publish_copy(source, target, data, original, *, preserve_time=False):
+    """压缩和解压共用。只发布完整的新文件，绝不覆盖同名目标。"""
+    if target.exists():
+        raise FileExistsError(f"同名文件 {target.name} 已存在，已保留双方文件。")
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".session-", delete=False) as out:
+            tmp = Path(out.name)
+            if out.write(data) != len(data):
+                raise OSError("会话文件写入不完整")
+            out.flush()
+            os.fsync(out.fileno())
+        if preserve_time:
+            os.utime(tmp, ns=(original.st_atime_ns, original.st_mtime_ns))
+        _check_source(source, _version(original))
+        if os.name == "nt":
+            os.rename(tmp, target)  # Windows 上已有目标时失败
+            tmp = None
+        else:
+            os.link(tmp, target)  # POSIX rename 会覆盖已有目标
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+    # 发布后再次检查，期间若有追加，留下两份供人工检查。
+    _check_source(source, _version(original))
+    source.unlink()
+
+
+def _open_existing(path, flags):
+    """保留追加语义，禁止存档被移走后自动造出没有 header 的文件。"""
+    return os.open(path, flags & ~os.O_CREAT)
+
 
 class SessionStore:
     """一个会话文件的读写句柄（2026-11-07 第 13 轮）
@@ -224,21 +272,7 @@ class SessionStore:
         坏行跳过，与 load() 的口径一致：数少了只会让 keep_from 偏小
         （保留区多留几条），是安全方向；数错了宁可多留不可少留。
         """
-        # 【第 35 轮】改走 _read_text：会话被归档（.jsonl.gz）之后也可能走到这里
-        #   （比如统计、或者压缩落盘前恰好 resume 了归档会话）。
-        #   统一一处读法，不在这里重复一遍"按后缀分支"的判断。
-        text = _read_text(self.path)
-        total = 0
-        for line in text.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                if json.loads(line).get("type") == "message":
-                    total += 1
-            except json.JSONDecodeError:
-                continue
-        return total
+        return len(_read_session(self.path)[0])
 
     def append_compaction(self, keep_from: int, summary: str,
                           before: int = 0, after: int = 0) -> None:
@@ -273,72 +307,32 @@ class SessionStore:
         })
 
     def _write_line(self, obj: dict) -> None:
-        """写一行 JSON 到文件末尾（2026-11-07 第 13 轮）
-
-        为什么每次 open/close 而不是一直持有文件句柄：
-          · Windows 上长期占着文件会让"用别的程序打开看"失败（文件锁）
-          · 进程被强杀时，缓冲区里的内容会丢；每次写完就关保证真的落盘
-          代价是每轮多几十次系统调用，相对于网络请求的耗时完全可以忽略。
-
-        ensure_ascii=False：让中文以原样存进去，不要变成 \\u4f60\\u597d。
-        否则出问题时 tail 一眼看过去全是转义码，没法排查。
-
-        为什么吞掉 OSError：
-          磁盘满、无权限、路径失效……会话记录失败不该打断正在进行的对话。
-          用户最多丢了这次存档，但当前对话还能继续——这个取舍明显更划算。
-
-        【第 35 轮】归档文件（.jsonl.gz）在这里直接拒写。
-          往 gzip 里 open("a") 追加普通文本，写出来的是一个从中间开始就坏掉
-          的文件——连前半段都解不出来，等于把整份历史毁了。
-          正常路径不会走到这（open_archive 会先解压），但 resume 那一步
-          万一解压失败（磁盘满），path 就还是 .gz；这时宁可丢这几条新存档，
-          也不能把旧历史一起弄坏。打一行 stderr 是因为这是异常路径，
-          静默的话用户永远不知道自己的对话没被记住。
-        """
+        """先序列化，再追加。残尾保留在原地，下一条从新行开始。"""
         if _is_archive(self.path):
-            print(
-                f"[会话存档] {self.path.name} 是归档文件，本轮消息没有写入。"
-                f"（归档不支持追加；重新打开该会话时会自动解压）",
-                file=sys.stderr,
-            )
+            print(f"[会话存档] {self.path.name} 是归档文件，不能直接追加。", file=sys.stderr)
             return
+        creating = obj.get("type") == "header"
         try:
-            with self.path.open("a", encoding="utf-8") as f:
-                # "a" 追加模式：文件不存在就创建，存在就写到末尾。
-                # encoding 必须显式指定：Windows 默认 GBK，中文会写坏。
-                f.write(json.dumps(obj, ensure_ascii=False) + "\n")
-                # 一行一个对象，末尾必须有换行——否则下一条会和它粘成一行，
-                # 下次读的时候整行都解析失败。
-        except OSError:
-            # 静默跳过。这里**故意不打印警告**：
-            # 存档失败往往是因为磁盘满，此时屏幕上再刷一行错误，
-            # 用户既没法处理，又会被打断注意力。
-            pass
-        except TypeError as e:
-            # 【2026-11-08 第 14.2 轮新增】消息里有 json 不认识的类型。
-            #   真实踩到的例子：assistant 消息的 tool_calls 是 openai SDK 的
-            #   pydantic 对象，json.dumps 直接抛 TypeError，而当时这里只捕 OSError，
-            #   于是异常一路冒到 _run_one_iteration，把**整轮对话打断**——
-            #   模型已经答完、工具还没执行，用户看到的是半截回答加一段红字。
-            #   根因已经在 Conversation.add_message 里用 normalize_message 修掉了，
-            #   这里加一道兜底：万一将来又有什么字段没规范化，宁可丢这一条存档，
-            #   也不能让正在进行的对话崩掉。
-            #
-            #   为什么只跳过、不写个"残缺版"：
-            #     assistant(tool_calls) 和后面的 tool 结果是成对的，写一半出去
-            #     会让恢复时 400（role=tool 找不到对应的 tool_calls）。
-            #     少一条消息只是"恢复时少一件事"，写坏配对是"恢复后直接不能用"。
-            #
-            #   为什么这条**要**打印而 OSError 不打印：
-            #     OSError 是环境问题（磁盘满），用户自己知道该怎么办；
-            #     这条是代码缺陷，不说出来就永远没人修。写 stderr 是为了不打断
-            #     rich 正在画的正文区域。
-            print(f"[会话存档] 这条消息没能写入（{type(e).__name__}: {e}）。"
-                  f"当前对话继续，但 --continue 会缺少这一条。", file=sys.stderr)
+            data = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+            if creating:
+                with self.path.open("xb") as out:
+                    out.write(data)
+                return
+            with open(self.path, "a+b", opener=_open_existing) as out:
+                out.seek(0)
+                if not _header_from_line(out.readline()):
+                    raise OSError("文件缺少有效的会话头")
+                out.seek(-1, os.SEEK_END)
+                if out.read(1) != b"\n":
+                    data = b"\n" + data
+                out.seek(0, os.SEEK_END)
+                out.write(data)
+        except (OSError, TypeError, ValueError) as exc:
+            if creating:
+                raise  # 创建失败交给会话层提示并重试，不向无头文件继续追加。
+            print(f"[会话存档] {self.path.name} 写入失败（{type(exc).__name__}: {exc}）。"
+                  "当前对话继续，恢复时可能缺少这条记录。", file=sys.stderr)
 
-    # -------------------------------------------------------------------------
-    # 3.2 读取
-    # -------------------------------------------------------------------------
     @classmethod
     def load(cls, path) -> Tuple[List[dict], dict]:
         """读一个会话文件，返回 (消息列表, header)（2026-11-07 第 13 轮）
@@ -457,7 +451,7 @@ class SessionStore:
     #   删除能力当然要有（有些人就是不想留），但要用户明确选、且二次确认。
     # -------------------------------------------------------------------------
     @classmethod
-    def usage_report(cls, days: int = 30) -> dict:
+    def usage_report(cls, days: int = 30, *, active=None) -> dict:
         """统计会话目录占了多少、有几个算"旧"（第 35 轮新增）
 
         【为什么先统计再动刀】
@@ -472,7 +466,7 @@ class SessionStore:
           代价：复制文件、从备份恢复会重置 mtime，让老会话看起来是新的。
             对清理来说这个方向的错误是安全的（少清一个），可以接受。
 
-        返回字典而不是元组：六个字段，用元组调用方记不住顺序。
+        总占用包含当前会话，但候选名单排除它。versions 供用户确认后复核文件状态。
         """
         directory = SESSIONS_DIR.expanduser()
         files = _session_files(directory)
@@ -481,6 +475,7 @@ class SessionStore:
         total_bytes = 0
         archived_count = 0
         old_paths: List[Path] = []
+        versions = {}
         old_bytes = 0
 
         for path in files:
@@ -494,7 +489,8 @@ class SessionStore:
                 archived_count += 1
                 continue  # 已经压过了：既不用再压，也不算"待清理"
 
-            if stat.st_mtime < cutoff:
+            if path != active and stat.st_mtime < cutoff:
+                versions[path] = _version(stat)
                 old_paths.append(path)
                 old_bytes += stat.st_size
 
@@ -505,161 +501,97 @@ class SessionStore:
             "old_count": len(old_paths),
             "old_bytes": old_bytes,
             "old_paths": old_paths,
+            "versions": versions,
             # files 是倒序（新的在前），所以最后一个就是最早创建的那个
             "oldest_name": files[-1].name if files else None,
             "days": days,
         }
 
     @classmethod
-    def compress_sessions(cls, paths) -> dict:
-        """把会话文件压成 .jsonl.gz，成功后才删原文件（第 35 轮新增）
-
-        【为什么不直接删】
-          见本节开头的说明：用 8%~15% 的空间换"一条都不丢"。
-          真要彻底删，用 delete_sessions，但要用户明确选。
-
-        【为什么必须"临时文件 + 原子替换"】
-          直接往目标名写的话，压缩途中断电就留下半个 .gz，而原文件已经删了
-          ——那才是真的数据没了。现在的顺序是：
-            读原文 → 写 .gz.tmp → os.replace 成 .gz → 删原文
-          任何一步崩掉，原文都还在。
-
-        返回：{"count", "before_bytes", "after_bytes", "skipped", "failed": [说明, ...]}
-          失败的文件**不删**，留在原地并在 failed 里说明原因。
-          skipped 是"压完反而没变小"的那几个——见下面那段判断。
-        """
+    def compress_sessions(cls, paths, *, versions=None, active=None) -> dict:
+        """保留原始 JSONL 字节和最后活动时间，压不小的文件原样保留。"""
         report = {"count": 0, "before_bytes": 0, "after_bytes": 0, "skipped": 0, "failed": []}
-
         for raw in paths:
             path = Path(raw)
             if _is_archive(path):
-                continue  # 已经是归档：重复调用不报错，直接跳过
-
+                continue
             try:
-                original = path.stat()  # 一次拿到大小和 mtime，下面两处都要用
-                before = original.st_size
-                text = _read_text(path)
-                if not text:
-                    # 读不出内容（文件坏了 / 没权限）：不压也不删。
-                    # 压一个空归档会让人以为"这个会话本来就是空的"。
-                    report["failed"].append(f"{path.name}（读不出内容，已跳过）")
-                    continue
-
-                target = path.with_name(path.name + ".gz")
-                tmp = target.with_name(target.name + ".tmp")
-                with gzip.open(tmp, "wt", encoding="utf-8") as handle:
-                    handle.write(text)
-                os.replace(tmp, target)  # 这一刻起归档是完整可读的
-                # 【2026-11-14 第 36 轮】把原文件的修改时间搬到归档上。
-                #   不搬的话，归档时间就是"压缩那一刻"，于是：
-                #     · /resume 按最后修改时间排序时，三个月前的会话会顶着
-                #       "刚刚"的时间戳排到第一位（用户会以为记录乱了）；
-                #     · /clean 自己靠 mtime 判断"多少天没动"，归档后这个判断
-                #       对 .jsonl.gz 就永久失效（它永远看起来是刚动过的）。
-                #   归档是原文件的替身，时间戳应当跟着走——这不是美化，
-                #   是让两处依赖 mtime 的逻辑继续成立。
-                try:
-                    os.utime(target, (original.st_atime, original.st_mtime))
-                except OSError:
-                    # 某些文件系统不让改时间戳。归档本身已经写成功了，
-                    # 为一个元数据失败把整次压缩判失败、还留着原文，不划算。
-                    pass
-                after = target.stat().st_size
-
-                # 【第 35 轮】压完没变小就撤销。
-                #   这不是理论情况：gzip 光头部固定开销就二十来字节，而
-                #   "开一次、问一句就退出"的小会话只有几百字节，压完可能反而更大
-                #   （实测 263 B 的会话压出 262 B）。留着这种归档没有任何好处：
-                #   空间没省、/resume 还要多一步解压。所以把刚写的归档删掉、原文留着。
-                if after >= before:
-                    target.unlink()
+                original = _cleanup_candidate(path, versions, active)
+                data = path.read_bytes()
+                # 避免把可容错读取的残缺会话变成无法严格恢复的归档。
+                _parse_session(data.decode("utf-8"), strict=True)
+                compressed = gzip.compress(data)
+                if len(compressed) >= len(data):
                     report["skipped"] += 1
                     continue
-
-                path.unlink()            # 归档就位之后才删原文
-
+                target = path.with_name(path.name + ".gz")
+                _publish_copy(path, target, compressed, original, preserve_time=True)
                 report["count"] += 1
-                report["before_bytes"] += before
-                report["after_bytes"] += after
-            except OSError as e:
-                # 磁盘满、文件被占用、权限不足……都不该让整批停下来：
-                # 能清几个算几个，把失败的报给用户。
-                report["failed"].append(f"{path.name}（{type(e).__name__}: {e}）")
-                # 顺手清掉可能残留的半截临时文件，免得下次 ls 看到奇怪的东西。
-                # 这里不用变量 tmp：它可能在异常发生前还没赋值。
-                try:
-                    leftover = path.with_name(path.name + ".gz.tmp")
-                    if leftover.exists():
-                        leftover.unlink()
-                except OSError:
-                    pass
-
+                report["before_bytes"] += len(data)
+                report["after_bytes"] += len(compressed)
+            except (OSError, ValueError) as exc:
+                report["failed"].append(f"{path.name}（{exc}）")
         return report
 
     @classmethod
-    def delete_sessions(cls, paths) -> dict:
-        """删掉指定的会话文件，删不掉的报出来（第 35 轮新增）
-
-        【为什么这个函数自己不弹确认】
-          它只管"删"，不问"要不要删"。确认放在命令层（/clean 里问两次），
-          因为"怎么问、问几次"是交互设计，会话层不该知道终端长什么样。
-          测试也能直接调它删临时文件，不用造一堆假回答。
-
-        返回：{"count", "freed_bytes", "failed": [...]}
-        """
+    def delete_sessions(cls, paths, *, versions=None, active=None) -> dict:
+        """只删除确认清单中仍未发生变化的文件。"""
         report = {"count": 0, "freed_bytes": 0, "failed": []}
         for raw in paths:
             path = Path(raw)
             try:
-                size = path.stat().st_size
+                original = _cleanup_candidate(path, versions, active)
                 path.unlink()
                 report["count"] += 1
-                report["freed_bytes"] += size
-            except OSError as e:
-                report["failed"].append(f"{path.name}（{type(e).__name__}: {e}）")
+                report["freed_bytes"] += original.st_size
+            except OSError as exc:
+                report["failed"].append(f"{path.name}（{exc}）")
         return report
 
     @classmethod
-    def open_archive(cls, path) -> Path:
-        """resume 之前调用：归档会话先解压回 .jsonl（第 35 轮新增）
-
-        【为什么必须解压，不能直接往 .gz 里追加】
-          SessionStore._write_line 用的是 open("a") —— 往 gzip 文件里追普通文本，
-          得到的是一个从中间开始就坏掉的文件，连它前半段都解不出来。
-          gzip 确实支持"多成员追加"（gzip.open("at")），但一旦某次写到一半崩了，
-          整个归档都读不了；而且"边聊边压"本身没有任何收益。
-
-        【解压后为什么删掉归档】
-          两份同时留着的话，list_sessions 会把同一个会话列两次
-          （一次 .jsonl、一次 .jsonl.gz），用户选哪个都会困惑。
-          数据没丢——全在新解出来的 .jsonl 里；等它再次变旧，
-          compress_sessions 会重新压一份。
-
-        【顺序：先写成功，再删归档】
-          反过来的话，中途失败就是"归档没了、新的还没写完"，真的丢数据。
-
-        不是归档（普通 .jsonl）就原样返回，调用方不用先判断类型。
-        """
+    def open_for_resume(cls, path):
+        """两个恢复入口只在验证成功后取得可追加的句柄和有效消息。"""
         source = Path(path)
-        if not _is_archive(source):
-            return source
-
-        target = source.with_name(source.name[: -len(".gz")])  # x.jsonl.gz → x.jsonl
         try:
-            text = _read_text(source)
-            # 先写临时文件再替换：同名 .jsonl 有可能已经存在（用户手动恢复过），
-            # 直接覆盖写一半就坏了。
-            tmp = target.with_name(target.name + ".tmp")
-            with open(tmp, "w", encoding="utf-8", newline="") as handle:
-                handle.write(text)
-            os.replace(tmp, target)
-            source.unlink()  # 新的已经落地，归档可以走了
-            return target
-        except OSError:
-            # 解压失败（磁盘满、目录只读）：原样返回归档。
-            # 拿到的是一个**能读**的路径，resume 照样能看到历史；
-            # 只是接下来往里追加会被 _write_line 拦下（那里也有防御）。
-            return source
+            original = source.stat()
+            if _is_archive(source):
+                # 读至 gzip 末尾，检查 CRC 和长度。不能用列表预览的容错读法。
+                with gzip.open(source, "rb") as handle:
+                    data = handle.read()
+                parsed = _parse_session(data.decode("utf-8"), strict=True)
+                target = source.with_suffix("")
+                restored, _ = _resume_view(parsed)
+                _publish_copy(source, target, data, original)
+            else:
+                target = source
+                # 不创建文件，也不改写旧历史。断电留下的半行由重放逻辑跳过。
+                with source.open("r+b") as handle:
+                    if not _header_from_line(handle.readline()):
+                        raise ValueError("缺少有效的会话头")
+                    handle.seek(0)
+                    parsed = _parse_session(handle.read().decode("utf-8", errors="replace"))
+                restored, _ = _resume_view(parsed)
+                _check_source(source, _version(original))
+            return cls(target), restored
+        except (OSError, EOFError, zlib.error, ValueError) as exc:
+            raise SessionRestoreError(f"{source.name}（{type(exc).__name__}: {exc}）") from exc
+
+    @classmethod
+    def open_archive(cls, path) -> Path:
+        """兼容旧调用方。解压失败明确报错，绝不把归档路径当成可写文件。"""
+        if not _is_archive(path):
+            return Path(path)
+        store, _ = cls.open_for_resume(path)
+        return store.path
+
+
+def _cleanup_candidate(path, versions, active):
+    if path == active:
+        raise OSError("正在使用的会话，已跳过。")
+    current = path.stat()
+    if path.is_symlink() or (versions is not None and versions.get(path) != _version(current)):
+        raise OSError("统计后文件已变化或为符号链接，已跳过。")
+    return current
 
 
 # =============================================================================
@@ -706,17 +638,18 @@ def read_header(path) -> dict:
         else:
             with open(target, "r", encoding="utf-8", errors="replace") as handle:
                 first = handle.readline()
-    except (OSError, EOFError, gzip.BadGzipFile):
+    except (OSError, EOFError, zlib.error):
         # EOFError / BadGzipFile：归档被截断（压缩到一半断电）。
         # 它们不是 OSError 的子类，必须单独接住。
         return {}
 
-    line = first.strip()
-    if not line:
-        return {}
+    return _header_from_line(first)
+
+
+def _header_from_line(line):
     try:
         obj = json.loads(line)
-    except json.JSONDecodeError:
+    except ValueError:
         return {}
     return obj if isinstance(obj, dict) and obj.get("type") == "header" else {}
 
@@ -742,7 +675,7 @@ def _read_text(path) -> str:
             with gzip.open(target, "rt", encoding="utf-8", errors="replace") as handle:
                 return handle.read()
         return target.read_text(encoding="utf-8", errors="replace")
-    except (OSError, EOFError, gzip.BadGzipFile):
+    except (OSError, EOFError, zlib.error):
         # EOFError / BadGzipFile：归档写坏了（压缩到一半断电、或者有人用
         #   git checkout 把二进制文件当文本处理过）。这两个都不是 OSError 的子类，
         #   必须单独接住，否则一条坏归档就能让整份会话列表打不开。
@@ -781,36 +714,33 @@ def _read_session(path) -> Tuple[List[dict], dict, dict]:
     坏行直接跳过、不抛异常：会话文件是"尽力保存"的产物，可能因为断电留下半行，
     为了半行坏数据让整个恢复失败不值得。
     """
-    messages: List[dict] = []
-    header: Dict = {}
-    compaction: Optional[dict] = None
+    return _parse_session(_read_text(path))
 
-    # 【第 35 轮】改走 _read_text：归档（.jsonl.gz）和普通 .jsonl 都从这一处进。
-    #   为什么不在这里自己 try OSError：读失败的各种情形（文件没了、归档坏了、
-    #   压缩包被截断）统一在 _read_text 里收口，那边返回空串，这里自然得到
-    #   "空会话"，少一层分支也少一处漏 catch。
-    text = _read_text(path)
 
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
+def _parse_session(text: str, *, strict=False):
+    """计数和重放只认同一种 message。U+2028 等 Unicode 字符属于正文。"""
+    messages = []
+    header = {}
+    compaction = None
+    for number, line in enumerate(text.split("\n"), 1):
+        if not line.strip():
             continue
         try:
             obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-
-        kind = obj.get("type")
-        if kind == "header":
+        except ValueError:
+            obj = None
+        kind = obj.get("type") if isinstance(obj, dict) else None
+        if kind == "header" and (not strict or number == 1):
             header = obj
         elif kind == "message" and isinstance(obj.get("message"), dict):
             messages.append(obj["message"])
         elif kind == "compaction":
-            # 后来覆盖前面：多次压缩只认最后一条。
-            # 它描述的保留区已经把之前几次压缩的结果包含在内了，
-            # 用更早的记录重建会退回到"压缩到一半"的状态。
-            compaction = obj
-
+            # 坐标按记录出现时的消息数校验，不能让后续追加把越界坐标变成有效坐标。
+            compaction = obj if _valid_compaction(obj, len(messages)) else None
+        elif strict and (not isinstance(kind, str) or kind in ("message", "header")):
+            raise ValueError(f"第 {number} 行不是有效的会话记录")
+    if strict and not header:
+        raise ValueError("归档缺少有效的会话头")
     return messages, header, compaction
 
 
@@ -843,28 +773,18 @@ def load_messages_for_resume(path, keep_system: bool = False) -> List[dict]:
       tool 结果的消息。这里补合成回执，避免恢复后第一次请求直接 400。
       keep_system=True 的排查模式**不修**：那时要看的正是原始现场。
     """
-    messages, _header, compaction = _read_session(path)
-
-    # 排查模式：原样返回，不做任何重建——这时要看的正是"当时到底存了什么"
+    parsed = _read_session(path)
     if keep_system:
-        return messages
+        return parsed[0]
+    return _resume_view(parsed)[0]
 
-    # 【2026-11-13 第 34 轮】有压缩记录就先重建"压缩后的视图"。
-    #   不重建的话，resume 拿回的是压缩前的完整历史，账本一估就超标，
-    #   于是每次 resume 都要重新压一次、重新花一次钱。
-    # 【2026-12-26 第 37 轮】恢复前补悬空工具调用（见 _read_session 之后的修复）：
-    #   进程在工具执行中被杀时，文件里可能只有 assistant(tool_calls) 没有 tool 结果。
-    #   不补的话恢复后第一次请求就被接口 400 拒掉。这里按"取到的最终消息"补，
-    #   所以无论有没有压缩记录都会经过这一道。
-    if compaction:
-        rebuilt = _apply_compaction(messages, compaction)
-        if rebuilt is not None:
-            return repair_dangling_tool_calls(rebuilt)
 
-    restored = [m for m in messages if m.get("role") != "system"]
-    # 用列表推导而不是在 load 里跳过：load 保持"忠实读取"的职责，
-    # 筛不筛由调用方决定
-    return repair_dangling_tool_calls(restored)
+def _resume_view(parsed):
+    """预览和恢复使用同一份有效历史，合成回执只进内存，不计入文件坐标。"""
+    messages, _header, compaction = parsed
+    rebuilt = _apply_compaction(messages, compaction) if compaction else None
+    effective = rebuilt if rebuilt is not None else [m for m in messages if m.get("role") != "system"]
+    return repair_dangling_tool_calls(effective), rebuilt is not None
 
 
 def inspect_session(path) -> dict:
@@ -885,18 +805,9 @@ def inspect_session(path) -> dict:
     返回 dict 而不是元组：四个字段（raw / effective / header / compacted），
       用元组的话调用方得记住顺序，可读性太差。
     """
-    messages, header, compaction = _read_session(path)
-
-    compacted = False
-    effective = None
-    if compaction:
-        rebuilt = _apply_compaction(messages, compaction)
-        if rebuilt is not None:
-            effective = rebuilt
-            compacted = True
-    if effective is None:
-        # 没有记录、或记录不可用：行为和以前一致（去掉 system 就是有效消息）
-        effective = [m for m in messages if m.get("role") != "system"]
+    parsed = _read_session(path)
+    messages, header, _ = parsed
+    effective, compacted = _resume_view(parsed)
 
     # 四个字段各对应列表里的一项展示，缺一个调用方就得再读一次盘：
     #   raw 取预览、effective 显示条数、header 显示时间、compacted 决定加不加"（压缩后）"。
@@ -909,6 +820,14 @@ def inspect_session(path) -> dict:
         "header": header,        # 会话元信息（开始时间、cwd、模型名）
         "compacted": compacted,  # 是否应用过压缩记录 → 列表里标"（压缩后）"
     }
+
+
+def _valid_compaction(record, count):
+    try:
+        keep_from = int(record.get("keep_from", -1))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return 0 <= keep_from <= count and isinstance(record.get("summary"), str)
 
 
 def _apply_compaction(messages: List[dict], record: dict) -> Optional[List[dict]]:
@@ -929,15 +848,11 @@ def _apply_compaction(messages: List[dict], record: dict) -> Optional[List[dict]
     那边靠 `[为节省上下文空间` 这个前缀识别"这是上次压缩留下的"，
     前缀对不上，防套娃判断就失效（症状是"压了没效果"，不报错）。
     """
-    try:
-        keep_from = int(record.get("keep_from", -1))
-    except (TypeError, ValueError):
+    if not _valid_compaction(record, len(messages)):
         return None
-    if keep_from < 0:
-        return None
-
+    keep_from = int(record["keep_from"])
     summary = record.get("summary") or ""
-    kept = messages[keep_from:] if keep_from < len(messages) else []
+    kept = messages[keep_from:]
     # 压缩时 system 是单独拎出去的，保留区理论上不含 system；
     # 但手工改过的文件可能有，过滤掉——否则会出现两个 system 抢规则。
     kept = [m for m in kept if isinstance(m, dict) and m.get("role") != "system"]

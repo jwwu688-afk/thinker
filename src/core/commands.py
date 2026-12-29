@@ -75,7 +75,7 @@ import time  # 【第 36 轮】/resume 显示"最后修改时间"，要把它格
 from dataclasses import dataclass  # 用一个"只装字段"的小类描述命令，省掉手写 __init__
 from typing import Awaitable, Callable, Dict  # handler 是"异步函数"，注册表是字典
 
-from core.session import SessionStore, inspect_session  # /resume 要列会话、读会话
+from core.session import SessionRestoreError, SessionStore, inspect_session  # /resume 要列会话、读会话
 
 
 @dataclass(frozen=True)
@@ -501,7 +501,7 @@ async def cmd_resume(conversation, args: str) -> None:
         else:
             # 取不到 mtime（文件刚被删、网络盘断开）时退回创建时间。
             # 宁可显示一个略旧但真实的时间，也不要显示空字符串或 "1970-01-01"。
-            stamp = header.get("started_at", "")[:16].replace("T", " ")
+            stamp = str(header.get("started_at", ""))[:16].replace("T", " ")
         # "2026-11-07T23:47:12" → "2026-11-07 23:47"。
         # 去掉秒和 T：列表里不需要精确到秒，短一点更好扫。
 
@@ -522,22 +522,15 @@ async def cmd_resume(conversation, args: str) -> None:
         ui.print_info("已取消。")
         return
 
-    # 【第 35 轮】归档会话（.jsonl.gz）先解压回 .jsonl 再切过去。
-    #   为什么必须在这一步做：SessionStore._write_line 用的是 open("a")，
-    #   往 gzip 里追加普通文本会把整份历史写坏（连前半段都解不出来）。
-    #   _write_line 里虽然也有防御，但那条路等于"这轮聊的全没存档"。
-    #   解压出来的新文件与归档同名、内容一条不少，归档本身会被收走
-    #   （留着会让 /resume 列表把同一个会话列两次）。
     raw_target = picked[idx]
-    target = SessionStore.open_archive(raw_target)
+    try:
+        count, estimated = conversation._load_session_into_history(raw_target)
+    except SessionRestoreError as exc:
+        ui.print_error(f"会话恢复失败，仍在当前对话中：{exc}")
+        return
+    target = getattr(getattr(conversation, "_session", None), "path", raw_target)
     if target != raw_target:
         ui.print_info(f"这个会话是归档状态，已解压为 {target.name}。")
-
-    # 换历史走的是和 --continue 完全相同的那个方法。
-    # 为什么不在这里自己写一遍：那段逻辑有四个步骤（读文件、换历史、
-    # 补用量账本、换会话句柄），第 13.1 轮就是漏了第三步导致恢复长会话必 400。
-    # 两处各写一遍，下次改动只会补在一处。
-    count, estimated = conversation._load_session_into_history(target)
 
     ui.print_success(f"已切换到：{target.name}")
     ui.print_info(f"共 {count} 条消息，按字符估算上下文约 {estimated:,} token")
@@ -600,7 +593,10 @@ async def cmd_clean(conversation, args: str) -> None:
         ui.print_error("子 agent 里不能用 /clean。")
         return
 
-    report = SessionStore.usage_report(_CLEAN_OLD_DAYS)
+    def active_path():
+        return getattr(getattr(conversation, "_session", None), "path", None)
+
+    report = SessionStore.usage_report(_CLEAN_OLD_DAYS, active=active_path())
 
     if report["count"] == 0:
         ui.print_warning("还没有任何会话文件，不用清理。")
@@ -612,7 +608,7 @@ async def cmd_clean(conversation, args: str) -> None:
     ui.print_info(summary)
 
     if not report["old_count"]:
-        ui.print_info(f"没有超过 {_CLEAN_OLD_DAYS} 天没动过的会话，暂时不用清理。")
+        ui.print_info(f"排除当前会话后，没有超过 {_CLEAN_OLD_DAYS} 天没动过的待清理会话，暂时不用清理。")
         return
 
     ui.print_warning(
@@ -634,7 +630,9 @@ async def cmd_clean(conversation, args: str) -> None:
         return
 
     if choice == 0:
-        result = SessionStore.compress_sessions(report["old_paths"])
+        result = SessionStore.compress_sessions(
+            report["old_paths"], versions=report["versions"], active=active_path()
+        )
         saved = max(0, result["before_bytes"] - result["after_bytes"])
         if result["count"]:
             ui.print_success(
@@ -678,7 +676,9 @@ async def cmd_clean(conversation, args: str) -> None:
         ui.print_info("已取消。")
         return
 
-    result = SessionStore.delete_sessions(report["old_paths"])
+    result = SessionStore.delete_sessions(
+        report["old_paths"], versions=report["versions"], active=active_path()
+    )
     if result["count"]:
         ui.print_success(
             f"已删除 {result['count']} 个会话，释放 {_human_size(result['freed_bytes'])}。"
@@ -727,7 +727,7 @@ def _first_user_text(messages) -> str:
         elif isinstance(content, list):  # 标准格式：内容块列表
             text = " ".join(
                 block.get("text", "") for block in content
-                if isinstance(block, dict) and block.get("type") == "text"
+                if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
             )
         else:
             continue  # None 或其他奇怪结构，跳过这一条继续找

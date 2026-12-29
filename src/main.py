@@ -24,6 +24,7 @@
 import asyncio  # 导入 asyncio 工具箱：让程序在"等网络回复"的时候还能去干别的事（异步）
 import os  # 用来读环境变量（拿模型名、压缩阈值）和当前目录
 import sys  # 【第 11 轮】读命令行参数（--version / --continue / -c）
+from core.session import SessionRestoreError
 from core.conversation import Conversation  # 导入对话总管 Conversation 类，后面靠它启动聊天
 from ui.theme import console, ACCENT, DIM, WIDTH, STAR, WARN  # 配色与符号（WARN_SIGN 已随主目录警告一起移除）
 # 注：OK 只在已删除的 run_init 里用过，随它一起去掉了
@@ -153,7 +154,7 @@ def run_continue():
     if path is None:
         console.print(Text("  没有找到可恢复的会话，这次从头开始。", style=WARN))
     else:
-        console.print(Text(f"  接着上次的会话：{path.name}", style=DIM))
+        console.print(Text(f"  正在恢复会话：{path.name}", style=DIM))
     return path
 
 
@@ -239,6 +240,9 @@ def cli():
     try:
         asyncio.run(main(resume_path))
         # asyncio.run 是异步世界的"启动器"：它负责建立一个事件循环，把 main() 跑起来，跑完再收尾
+    except SessionRestoreError as exc:
+        console.print(Text(f"  会话恢复失败，已停止续聊：{exc}", style=WARN))
+        raise SystemExit(1) from None
     except KeyboardInterrupt:
         # 【2026-11-06 第 2 轮新增】用户按 Ctrl+C 时，别再打一大段红色堆栈吓人，说句话就好
         console.print()
