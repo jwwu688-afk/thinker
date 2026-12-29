@@ -13,10 +13,16 @@
 import asyncio  # 用来创建"后台任务"（连 MCP 服务器比较慢，不能卡住启动）
 import json
 import sys  # 【2026-11-18】超时提示走 stderr，不混进正常输出
+from collections import defaultdict
+from dataclasses import dataclass
+from typing import Optional
+
+from core.permissions import BUILTIN_TOOLS
+from tools.base_tool import BaseTool
 from tools.tool_result import ToolFailure, ToolResult
 from tools.cmd_runner import CmdRunner  # 导入命令执行工具
 from tools.file_tools import FileRead, FileWrite, FileEdit, FileGlob, FileGrep  # 【第 8 轮】五个文件专用工具
-from tools.mcp_tool import McpTool  # 导入"MCP 工具包装器"（把外部工具包成我们能用的样子）
+from tools.mcp_tool import McpTool, mcp_tool_name  # 导入"MCP 工具包装器"（把外部工具包成我们能用的样子）
 from tools.smart_context_cropper import SmartContextCropper  # 导入上下文裁剪工具
 from tools.task import Task  # 导入子任务工具（让模型能派活）
 from tools.todo_write import TodoWrite  # 导入待办清单工具
@@ -44,6 +50,28 @@ MCP_READY_TIMEOUT = 6.0
 MCP_REGISTRATION_POLL_INTERVAL = 0.2
 
 
+@dataclass(frozen=True)
+class ToolRegistration:
+    """一次登记绑定一个公开名称、来源和执行对象。内置工具没有所属服务。"""
+
+    name: str
+    tool: BaseTool
+    server: Optional[str] = None
+    remote_name: Optional[str] = None
+
+    @property
+    def is_mcp(self) -> bool:
+        return self.server is not None
+
+    @property
+    def readonly_hint(self) -> bool:
+        return self.is_mcp and getattr(self.tool, "is_readonly", False) is True
+
+    def json_schema(self):
+        schema = self.tool.json_schema()
+        return {**schema, "function": {**schema["function"], "name": self.name}}
+
+
 class ToolManager:
     # 工具管理器。同样是单例，全程序共用一个
     _instance = None  # 唯一实例
@@ -58,7 +86,7 @@ class ToolManager:
 
     def __init__(self):
         if not self._initialized:
-            self.tools = {}  # 字典：键是工具名，值是工具对象
+            self.tools: dict[str, ToolRegistration] = {}
             # Important tools should be placed lower, as this affects their position in the prompt.
             # 翻译：越重要的工具越晚登记（因为字典保持插入顺序，
             # 后面登记的工具在给模型的清单里排得越靠后，位置越显眼）
@@ -130,12 +158,7 @@ class ToolManager:
                 registered.add(name)  # 先标记：无论下面成功失败，都不再重复处理
                 try:
                     response = await session.list_tools()  # 问它："你都有什么工具？"
-                    tools = response.tools  # 拿到工具清单
-                    # 【第 31 轮】记回客户端，/mcp 才能显示"几个工具"
-                    self._mcp_client.note_tools(name, [tool.name for tool in tools])
-                    for tool in tools:  # 遍历每一个工具
-                        mcp_tool = McpTool(tool, session)  # 包装成我们内部能用的工具对象
-                        self._register_tool(tool.name, mcp_tool)  # 用工具原名登记
+                    self._register_server(name, session, response.tools)
                 except Exception as e:  # 这个服务器出问题了
                     # 【2026-11-07 第 13.1 轮】退出瞬间的失败不是失败。
                     #   程序收尾时后台任务被取消，没跑完的 list_tools 会抛一个 str 为空的异常，
@@ -150,15 +173,48 @@ class ToolManager:
                     self._mcp_client.note_tool_error(name, reason)
                     print(f"[MCP] 获取工具列表失败：{reason}（服务器 {name}，已跳过）")
 
-            # 连接阶段整体结束了就收工。注意这个判断必须放在遍历**之后**：
-            # is_ready 是在 _connect_all 返回后才点亮的，点亮时 connections 已经完整，
-            # 先遍历再判断，最后一个服务器就不会被漏掉。
+            # list_tools 等待期间可能连上最后一个服务，退出前对照最新连接表。
             if self._mcp_client.is_ready:
-                return
+                if registered.issuperset(self._mcp_client.connections):
+                    return
+                continue
             await asyncio.sleep(MCP_REGISTRATION_POLL_INTERVAL)
 
     def _register_tool(self, name, tool_instance):
-        self.tools[name] = tool_instance  # 就是往字典里塞一条
+        """内置工具独占短名称，MCP 服务统一由 _register_server 登记。"""
+        if isinstance(tool_instance, McpTool) or name in self.tools or name.startswith("mcp__"):
+            raise ValueError(f"工具名称冲突：{name}")
+        self.tools[name] = ToolRegistration(name, tool_instance)
+
+    def _register_server(self, server, session, tools):
+        # 先核对整份清单，重复或歧义名称不能留下半份登记。
+        entries = {}
+        for tool in tools:
+            alias = mcp_tool_name(server, tool.name)
+            if alias in entries or alias in self.tools or alias in BUILTIN_TOOLS:
+                raise ValueError(f"工具名称冲突：{tool.name} → {alias}")
+            entries[alias] = ToolRegistration(alias, McpTool(tool, session), server, tool.name)
+        self.tools.update(entries)
+        self._mcp_client.note_tools(server, [entry.remote_name for entry in entries.values()])
+        self._update_mcp_notices()
+
+    def _update_mcp_notices(self):
+        """较晚连上的服务也可能重名，给双方的 /mcp 状态都补上对应名称。"""
+        sources = defaultdict(list)
+        for entry in self.tools.values():
+            if entry.is_mcp:
+                sources[entry.remote_name].append(entry)
+        notices = defaultdict(list)
+        for raw, entries in sorted(sources.items()):
+            owners = sorted(entry.server for entry in entries)
+            if raw in BUILTIN_TOOLS:  # 包括尚未加载的 skill
+                owners.insert(0, "内置")
+            for entry in entries:
+                if len(owners) > 1:
+                    notices[entry.server].append(f"工具重名冲突：{raw}（{'、'.join(owners)}）→ {entry.name}")
+                elif entry.name != f"mcp__{entry.server}__{raw}":
+                    notices[entry.server].append(f"工具别名：{raw} → {entry.name}")
+        self._mcp_client.tool_notices = dict(notices)
 
     def refresh_skill_tool(self) -> bool:
         """按「磁盘上有没有技能」登记或摘掉 skill 工具（2026-11-10 第 21 轮新增）
@@ -251,12 +307,15 @@ class ToolManager:
         exclude = exclude or set()  # 如果传了 None，就换成空集合（方便后面判断"在不在里面"）
         allow = None if allow is None else set(allow)  # None 保持 None，表示"不限制"
         descriptions = []  # 准备结果列表
-        for tool_name, tool_instance in self.tools.items():  # 遍历字典的每一对"键和值"
+        # 内置工具维持提示词次序，外部工具的排列与服务完成连接的先后无关。
+        entries = sorted(self.tools.values(), key=lambda entry: entry.name if entry.is_mcp else "")
+        for entry in entries:
+            tool_name = entry.name
             if allow is not None and tool_name not in allow:  # 不在白名单里
                 continue  # 【第 18 轮】不给它，从源头掐断（比事后拦更可靠）
             if tool_name in exclude:  # 如果在"要隐藏"的名单里
                 continue  # 跳过它
-            descriptions.append(tool_instance.json_schema())  # 取它的"自我介绍"，加进清单
+            descriptions.append(entry.json_schema())  # 取它的"自我介绍"，加进清单
         return descriptions  # 返回清单
 
     @staticmethod
@@ -270,20 +329,25 @@ class ToolManager:
             return ToolFailure(f"工具参数必须是合法的 JSON 对象（{exc}）。请检查参数后重试。")
         return args
 
-    async def run_tool(self, tool_name, **kwargs) -> ToolResult:
-        """规范化工具返回值。查找和执行异常由会话统一转换为失败回执。"""
-        tool = self.tools.get(tool_name)  # 按名字找工具，找不到返回 None
-        if tool is None:  # 找不到就直接抛，不再伪装成"正常结果"
+    def resolve_tool(self, name: str) -> ToolRegistration:
+        entry = self.tools.get(name)
+        if entry is None or entry.name != name:
             available = "、".join(sorted(self.tools)) or "（无）"
-            # 把可用清单带回给模型：它下次就会照着清单挑，而不是继续猜名字
-            raise KeyError(f"找不到工具 '{tool_name}'。当前可用：{available}")
-        return ToolResult.from_output(await tool.act(**kwargs))
+            raise KeyError(f"找不到工具 '{name}'。当前可用：{available}")
+        return entry
+
+    async def run_tool(self, tool_name, /, **kwargs) -> ToolResult:
+        """会话传入审批时绑定的记录。保留按名称直接调用的接口。"""
+        entry = self.resolve_tool(tool_name) if isinstance(tool_name, str) else tool_name
+        if self.tools.get(entry.name) is not entry:
+            raise RuntimeError(f"工具 '{entry.name}' 在审批期间已变更，请重新发起调用。")
+        return ToolResult.from_output(await entry.tool.act(**kwargs))
 
     def get_tool_status(self, tool_name):
         # 查某个工具的"状态"（目前只有 todo_write 用得上，用来生成提醒文字）
-        tool = self.tools.get(tool_name)  # 按名字找
-        if tool:  # 找到了
-            return tool.get_status()  # 让它自己汇报
+        entry = self.tools.get(tool_name)  # 按名字找
+        if entry:  # 找到了
+            return entry.tool.get_status()  # 让它自己汇报
         return "找不到这个工具。"  # 没找到
 
     def is_tool_repeatable(self, tool_name):
@@ -296,10 +360,10 @@ class ToolManager:
           HistoryManager 不该依赖 ToolManager（会循环依赖），所以这里提供一个
           独立的查询入口，由 Conversation 把它"注入"给 HistoryManager（见 set_repeatable_checker）。
         """
-        tool = self.tools.get(tool_name)  # 按名字找
-        if tool is None:  # 找不到
+        entry = self.tools.get(tool_name)  # 按名字找
+        if entry is None:  # 找不到
             return False  # 保守：未知工具按"不可折叠"处理，宁可多保留
-        return bool(getattr(tool, "is_repeatable", False))  # 读工具的 is_repeatable 属性
+        return bool(getattr(entry.tool, "is_repeatable", False))  # 读工具的 is_repeatable 属性
 
     def is_readonly_tool(self, tool_name: str) -> bool:
         """这个工具是否"自己声明了只读"（2026-11-13 第 33.5 轮新增）
@@ -311,8 +375,8 @@ class ToolManager:
         找不到工具（还没注册完 / 已下线）返回 False：没声明就当能写，安全方向。
         计划模式依赖这个返回值决定"MCP 工具直接放行还是问用户"。
         """
-        tool = self.tools.get(tool_name)
-        return bool(getattr(tool, "is_readonly", False))
+        entry = self.tools.get(tool_name)
+        return entry.readonly_hint if entry else False
 
     async def shutdown(self):
         """关闭所有外部资源（2026-11-06 第 2 轮新增）

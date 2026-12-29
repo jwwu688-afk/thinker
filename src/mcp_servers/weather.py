@@ -9,7 +9,7 @@
 # 数据来源：美国国家气象局（NWS）的公开接口。所以只支持美国的地点。
 #
 # 你可以把它当成"怎么写一个 MCP 服务器"的模板：
-#   1. 建一个 FastMCP 对象
+#   1. 建一个 MCP 服务对象
 #   2. 用 @mcp.tool() 装饰函数，那个函数就变成一个工具了
 #   3. 最后 mcp.run() 把它跑起来
 #
@@ -18,10 +18,13 @@
 
 from typing import Any  # 类型标注工具
 import httpx  # httpx 是一个"能异步发网络请求"的库（类似 requests，但支持异步）
-from mcp.server.fastmcp import FastMCP  # FastMCP 是官方提供的"快速搭服务器"工具
+try:
+    from mcp.server.mcpserver import MCPServer  # MCP SDK 2.x
+except ModuleNotFoundError:
+    from mcp.server.fastmcp import FastMCP as MCPServer  # MCP SDK 1.x
 
-# Initialize FastMCP server
-mcp = FastMCP("weather", log_level="WARNING")
+
+mcp = MCPServer("weather", log_level="WARNING")
 # 创建一个 MCP 服务器对象，名字叫 weather，日志级别设为 WARNING（只显示警告和错误，不啰嗦）
 
 # Constants

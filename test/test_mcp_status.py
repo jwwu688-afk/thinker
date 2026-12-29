@@ -51,6 +51,7 @@ class FakeClient:
         self.failures = failures or {}
         self.tool_names = tool_names or {}
         self.tool_errors = tool_errors or {}
+        self.tool_notices = {}
         # status_snapshot 里只调 self._ready.is_set()，用 lambda 顶替 asyncio.Event
         self._ready = SimpleNamespace(is_set=lambda: ready)
 
@@ -247,8 +248,8 @@ try:
         return mid, set(manager.tools)
 
     mid_tools, final_tools = asyncio.run(_run_registration())
-    check("未全部就绪时，已连上的服务器先登记", mid_tools == {"t1", "t2"}, mid_tools)
-    check("全部就绪后补齐剩下的", final_tools == {"t1", "t2", "t3"}, final_tools)
+    check("未全部就绪时，已连上的服务器先登记", mid_tools == {"mcp__fast__t1", "mcp__fast__t2"}, mid_tools)
+    check("全部就绪后补齐剩下的", final_tools == {"mcp__fast__t1", "mcp__fast__t2", "mcp__slow__t3"}, final_tools)
     check("工具名按服务器记回客户端", fake_client.tool_names.get("fast") == ["t1", "t2"], fake_client.tool_names)
 finally:
     tm_mod.McpTool = _original_mcp_tool  # 一定要还原，别把替身泄漏给后面的用例

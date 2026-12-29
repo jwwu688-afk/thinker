@@ -64,7 +64,8 @@
 # 宁可多问不留洞（命令只信白名单、MCP 未声明就 ASK），成本只是用户多按一次回车，收益是堵住模型"我保证安全"的绕过路径。
 
 import re  # 用正则匹配危险命令
-from dataclasses import dataclass  # 装判断结果的小容器
+from dataclasses import dataclass
+from typing import Optional
 
 from core.auto_memory import is_memory_path  # 【第 12 轮】识别"记忆目录"，那里读写免审批
 from core.modes import MODE_ACCEPT, MODE_AUTO, MODE_DEFAULT, MODE_PLAN  # 【第 33 轮】四档模式
@@ -124,7 +125,7 @@ _MEMORY_TOOLS = {
 # 维护约定：新增内置工具时必须加进这个集合，否则它会被当成 MCP 工具、
 # 在计划模式下变成"要用户点确认"。漏加的后果不严重（多问一次），
 # 但会让"内置工具不用问"这个预期悄悄失效。
-_BUILTIN_TOOLS = READ_ONLY_TOOLS | WRITE_TOOLS | {
+BUILTIN_TOOLS = READ_ONLY_TOOLS | WRITE_TOOLS | {
     "cmd_runner", "task", "skill", "todo_write", "smart_context_cropper",
 }
 
@@ -430,7 +431,7 @@ def _segment_is_readonly(segment: str) -> bool:
     return True
 
 
-def _classify_base(tool_name: str, args: dict) -> Decision:
+def _classify_base(tool_name: Optional[str], args: dict) -> Decision:
     """第 9 轮那套规则，一字未改（2026-11-12 第 33 轮原样抽出）
 
     参数 args 是模型给的工具参数（可能带 need_user_approve）。
@@ -477,7 +478,7 @@ def _classify_base(tool_name: str, args: dict) -> Decision:
     return Decision(ACTION_ASK, "normal", "")
 
 
-def _apply_mode(base: Decision, tool_name: str, args: dict, mode: str, readonly_hint: bool = False) -> Decision:
+def _apply_mode(base: Decision, tool_name: Optional[str], args: dict, mode: str, readonly_hint: bool = False) -> Decision:
     """按当前工作模式过滤基础判定（2026-11-12 第 33 轮新增）
 
     四档的处理顺序是刻意的：先看 auto（全放行，连 base 都不用细看），
@@ -528,7 +529,7 @@ def _apply_mode(base: Decision, tool_name: str, args: dict, mode: str, readonly_
         #     · 没声明 → ask，弹一次确认，用户回车即可执行。
         #   为什么不静默放行：MCP 里可能有"提交工单""发消息"这类动作，
         #   计划模式的价值就是"动手之前先看一眼"，静默放行等于把它取消。
-        if tool_name not in _BUILTIN_TOOLS:
+        if tool_name not in BUILTIN_TOOLS:
             if readonly_hint:
                 return Decision(ACTION_ALLOW, "low", "")
             return Decision(ACTION_ASK, "normal", "")
@@ -560,7 +561,8 @@ def _apply_mode(base: Decision, tool_name: str, args: dict, mode: str, readonly_
     return base
 
 
-def classify(tool_name: str, args: dict, mode: str = MODE_DEFAULT, readonly_hint: bool = False) -> Decision:
+def classify(tool_name: str, args: dict, mode: str = MODE_DEFAULT, readonly_hint: bool = False,
+             *, is_mcp: bool = False) -> Decision:
     """判断这次工具调用要怎么处理（2026-11-12 第 33 轮加 mode 参数）
 
     参数 args 是模型给的工具参数（可能带 need_user_approve）。
@@ -574,5 +576,7 @@ def classify(tool_name: str, args: dict, mode: str = MODE_DEFAULT, readonly_hint
     返回 Decision，调用方只需要看 action / risk / reason。
     """
     args = args or {}
-    base = _classify_base(tool_name, args)
-    return _apply_mode(base, tool_name, args, mode, readonly_hint)
+    # 外部工具只走通用规则。即使原名是 file_read，也不能借用内置工具的权限。
+    policy_name = None if is_mcp else tool_name
+    base = _classify_base(policy_name, args)
+    return _apply_mode(base, policy_name, args, mode, readonly_hint)

@@ -1548,26 +1548,6 @@ class Conversation:
         """
         return classify(tool_name, args).need_approval
 
-    def _readonly_hint(self, tool_name: str) -> bool:
-        """这个工具是否"自己声明了只读"（2026-11-13 第 33.5 轮新增）
-
-        目前只有 MCP 工具能给出这个信息（服务端 Tool.annotations.readOnlyHint）。
-        计划模式用它决定"MCP 工具直接放行"还是"问用户一次"——和 Claude Code 一致：
-        声明了只读就不打扰，没声明就请求权限。
-
-        为什么包一层 try、取不到就当"不是只读"：
-          MCP 工具是后台异步注册的，对话第一轮时工具表可能还没填满；
-          测试里的裸对象也可能没有 _tool_manager。这些情况下返回 False 是安全方向——
-          多问一次确认，而不是把一个会提交工单的外部工具静默放出去。
-        """
-        manager = getattr(self, "_tool_manager", None)
-        if manager is None:
-            return False
-        try:
-            return manager.is_readonly_tool(tool_name)
-        except Exception:
-            return False
-
     async def _handle_tool_calls(self, tool_calls):
         """按连续的安全批次调度。单项和合批共享执行函数，只有这里按原序写回执。"""
         parsed = [ToolManager.parse_arguments(getattr(call.function, "arguments", None)) for call in tool_calls]
@@ -1669,7 +1649,8 @@ class Conversation:
             self._ui_manager.print_warning(reason)
             return ToolResult(reason, "denied")
 
-        decision = classify(name, args, self.mode, self._readonly_hint(name))
+        entry = self._tool_manager.resolve_tool(name)
+        decision = classify(entry.name, args, self.mode, entry.readonly_hint, is_mcp=entry.is_mcp)
         if decision.is_denied:
             shown = self._ui_manager.format_tool_call(name, args)
             self._ui_manager.print_warning(f"已拦截（计划模式）：{shown}")
@@ -1702,7 +1683,7 @@ class Conversation:
                     return ToolResult(f"用户拒绝覆盖未完整读取的文件。{reason}", "denied")
                 execution_args = dict(args, _approved_read=partial)
 
-        result = ToolResult.from_output(await self._tool_manager.run_tool(name, **execution_args))
+        result = ToolResult.from_output(await self._tool_manager.run_tool(entry, **execution_args))
         if result.status != "success":
             return result
         try:

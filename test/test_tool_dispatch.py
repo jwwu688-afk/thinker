@@ -14,8 +14,7 @@ from core.history.history_manager import HistoryManager
 from core.permissions import classify
 from tools.cmd_runner import CmdRunner
 from tools.file_tools import FileRead
-from tools.mcp_tool import McpTool
-from tools.tool_manager import ToolManager
+from tools.tool_manager import ToolManager, ToolRegistration
 
 
 def call(name, key="a", **args):
@@ -37,8 +36,8 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         conv._post_tool_hooks = AsyncMock(return_value="")
         conv._tool_manager = object.__new__(ToolManager)
         self.tools = {name: SimpleNamespace(act=AsyncMock(return_value="ok")) for name in
-                      ("file_read", "file_glob", "file_grep", "file_write", "todo_write", "task", "skill")}
-        conv._tool_manager.tools = self.tools
+                      ("file_read", "file_glob", "file_grep", "file_write", "todo_write", "task", "skill", "cmd_runner")}
+        conv._tool_manager.tools = {name: ToolRegistration(name, tool) for name, tool in self.tools.items()}
         self.conv = conv
         reminder = patch("core.conversation.get_reminder", return_value="last")
         reminder.start()
@@ -196,7 +195,7 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         self.tools["todo_write"].act.assert_not_awaited()
 
     async def test_failed_builtin_and_bad_arguments(self):
-        self.tools["file_read"] = FileRead()
+        self.conv._tool_manager.tools["file_read"] = ToolRegistration("file_read", FileRead())
         invalid = call("file_read", "2")
         invalid.function.arguments = None
         results = await self.dispatch(call("file_read", path=""), invalid)
@@ -214,30 +213,31 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mcp_errors(self):
         fake = AsyncMock()
-        self.tools["external"] = McpTool(SimpleNamespace(name="external"), fake)
+        self.conv._tool_manager._mcp_client = Mock()
+        self.conv._tool_manager._register_server("test", fake, [SimpleNamespace(name="external")])
         self.conv._mode = "auto"
         for flag in ("is_error", "isError"):
             fake.call_tool.return_value = SimpleNamespace(content=[SimpleNamespace(text="failed remotely")],
                                                           **{flag: True})
-            results = await self.dispatch(call("external"))
+            results = await self.dispatch(call("mcp__test__external"))
             self.assertEqual(results[0].status, "failed")
             self.assertIn("failed remotely", self.messages[0]["content"][0]["text"])
         fake.call_tool.return_value = {"content": [{"text": "remote detail"}], "isError": True}
-        results = await self.dispatch(call("external"))
+        results = await self.dispatch(call("mcp__test__external"))
         self.assertEqual(results[0].status, "failed")
         self.assertIn("remote detail", results[0])
         fake.call_tool.side_effect = OSError("offline")
-        results = await self.dispatch(call("external"))
+        results = await self.dispatch(call("mcp__test__external"))
         self.assertEqual(results[0].status, "failed")
         self.conv._post_tool_hooks.assert_not_awaited()
         fake.call_tool.side_effect = None
         fake.call_tool.return_value = SimpleNamespace(content=[SimpleNamespace(text="error is just text")], isError=False)
-        results = await self.dispatch(call("external"))
+        results = await self.dispatch(call("mcp__test__external"))
         self.assertEqual(results[0].status, "success")
         self.conv._post_tool_hooks.assert_awaited_once()
 
     async def test_command_exit_and_both_streams(self):
-        self.tools["cmd_runner"] = CmdRunner()
+        self.conv._tool_manager.tools["cmd_runner"] = ToolRegistration("cmd_runner", CmdRunner())
         self.conv._mode = "auto"
         self.conv._post_tool_hooks.return_value = "\npost ran"
         for code in (1, 7, 0):

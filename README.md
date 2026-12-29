@@ -301,7 +301,7 @@ MCP 工具在 plan 下的处理也照 Claude Code：服务器用 `annotations.re
 | `/clean` | 清理旧会话存档：列出占用 → 选「压缩归档」（默认，数据不丢）或「删除」（二次确认）。见[数据存在哪](#数据存在哪) |
 | `/agents` | 列出内置子 agent 类型、工具白名单与模型 |
 | `/mode [default\|plan\|accept\|auto]` | 查看或切换工作模式（四档）。不带参数时列出全部并标出当前档 |
-| `/mcp` | MCP 服务器运行时状态：哪些已连接、各自几个工具、谁失败/被跳过 |
+| `/mcp` | MCP 服务器连接状态、工具数量、重名冲突与特殊名称映射 |
 | `/model` | 换模型：列出接口支持的模型让你选。只影响本次进程，不写回 `.env` |
 | `/skills [reload\|install <地址>]` | 列出已加载的技能、来源与扫描问题；`install` 从 GitHub 地址或本地目录装新技能 |
 
@@ -449,6 +449,12 @@ thinker mcp add duckduckgo -e HTTPS_PROXY=http://127.0.0.1:7890 -- C:/tools/duck
 }
 ```
 
+**第 41 轮起，所有 MCP 工具使用带服务名的公开名称。** 上例中的 `get_forecast` 在模型清单、Hook 和自定义子 Agent 的 `tools` 中写成 `mcp__weather__get_forecast`。原有的精确匹配规则要同步更新，MCP 服务自身继续使用原名。内置工具保留短名称。遇到重名、特殊字符或超长名称，用 `/mcp` 查看实际映射。
+
+**子进程环境按服务配置。** Thinker 使用 MCP SDK 默认环境，Windows 上补充命令解释器、系统目录和临时目录变量。需要额外代理时，在对应服务的 `command`、`args` 旁添加 `"env": {"HTTPS_PROXY": "http://127.0.0.1:7890"}` 并换成实际地址。只配置该服务需要的变量。不要把包含密钥的配置文件提交到仓库。
+
+环境过滤只限制启动时传给子进程的变量。本地服务仍能以当前用户的权限访问文件，请只接入可信服务。
+
 几个坑先说：
 
 - **`command` 和 `args` 都写绝对路径**。MCP 子进程的 cwd 继承自你启动 `thinker` 的目录，相对路径基本找不到文件。
@@ -530,7 +536,7 @@ thinker mcp add duckduckgo -e HTTPS_PROXY=http://127.0.0.1:7890 -- C:/tools/duck
 │   ├── ui/                     # 显示与输入（theme 管配色符号，见 ui/README.md）
 │   └── mcp_servers/            # 示例 MCP 服务器（weather / calculator）
 ├── demo/plane/                 # 用 Thinker 写的浏览器小游戏（零依赖，含 Node 逻辑回归）
-├── test/                       # 39 个脚本式回归（不是 pytest）：压缩 / mcp / hooks / 模式 / 技能 / 会话 / 清理
+├── test/                       # 40 个脚本式回归（不是 pytest）：压缩 / mcp / hooks / 模式 / 技能 / 会话 / 清理
 ├── docs/
 │   ├── ROADMAP.md              # 还有什么没做、为什么这么排
 │   └── 优化记录/                # 49 份逐轮改动记录（含根因分析）
@@ -546,7 +552,7 @@ thinker mcp add duckduckgo -e HTTPS_PROXY=http://127.0.0.1:7890 -- C:/tools/duck
 
 ## 验证
 
-`test/` 下现在有 **39 个脚本**（都不是 pytest，直接 `python test/xxx.py`，靠打印的 ✓ 和退出码判定结果）。**全部可跑、全部离线**——不联网、不消耗模型额度。
+`test/` 下现在有 **40 个脚本**（都不是 pytest，直接 `python test/xxx.py`，靠打印的 ✓ 和退出码判定结果）。**全部可跑、全部离线**——不联网、不消耗模型额度。
 
 一条命令跑完全部，末尾给汇总：
 

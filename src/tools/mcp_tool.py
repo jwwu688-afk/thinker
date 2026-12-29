@@ -12,9 +12,29 @@
 # 所以需要这个"适配器"来翻译一下。这个设计模式叫"适配器模式"。
 # =============================================================================
 
+import hashlib
+import json
+import re
+
 from tools.base_tool import BaseTool
 from tools.tool_result import ToolFailure, ToolResult
 from mcp import ClientSession, Tool  # 导入 MCP 的"会话"和"工具描述"两个类型
+
+
+def mcp_tool_name(server: str, raw_name: str) -> str:
+    """模型侧名称始终带服务标识。特殊字符、分隔符和长名称用稳定摘要消歧。"""
+    name = f"mcp__{server}__{raw_name}"
+    simple = r"[a-zA-Z0-9-]+(?:_[a-zA-Z0-9-]+)*"
+    if len(name) <= 64 and all(re.fullmatch(simple, part) for part in (server, raw_name)):
+        return name
+
+    # 三段式后缀与普通的两段式名称互不重叠，原始二元组参与摘要。
+    def label(part):
+        return re.sub(r"[^a-zA-Z0-9-]+", "_", part)[:19].strip("_") or "x"
+
+    pair = json.dumps([server, raw_name], ensure_ascii=True).encode("ascii")
+    suffix = hashlib.sha256(pair).hexdigest()[:16]
+    return f"mcp__{label(server)}__{label(raw_name)}__{suffix}"
 
 
 class McpTool(BaseTool):
@@ -23,11 +43,12 @@ class McpTool(BaseTool):
         # session：跟那个服务器的连接，调用工具时就靠它
         super().__init__()  # 父类初始化
         self.session = session  # 存下连接
+        self.remote_name = tool.name
         self.tool = tool  # 存下工具描述
 
     @staticmethod
     def get_tool_name():
-        return ""  # 静态方法返回空字符串，因为真正的名字要从 self.tool.name 取（每个外部工具都不一样）
+        return ""  # 静态方法返回空字符串，因为真正的名字要从 self.remote_name 取（每个外部工具都不一样）
 
     @property
     def is_readonly(self) -> bool:
@@ -53,21 +74,21 @@ class McpTool(BaseTool):
             hint = getattr(annotations, "read_only_hint", None)
         if hint is None and isinstance(annotations, dict):
             hint = annotations.get("readOnlyHint", annotations.get("read_only_hint"))
-        return bool(hint)
+        return hint is True
 
     async def act(self, **kwargs):
         try:
-            response = await self.session.call_tool(self.tool.name, kwargs)
+            response = await self.session.call_tool(self.remote_name, kwargs)
             # SDK 版本不同可能使用不同拼写，任一个明确报错都要保留。
             def get(key):
                 return response.get(key) if isinstance(response, dict) else getattr(response, key, None)
 
             text = self._content_to_text(get("content") or [])
             if get("is_error") or get("isError"):
-                return ToolFailure(text or f"MCP 工具 {self.tool.name} 报告错误，未提供说明。")
+                return ToolFailure(text or f"MCP 工具 {self.remote_name} 报告错误，未提供说明。")
             return ToolResult(text)
         except Exception as exc:
-            return ToolFailure(f"调用外部 MCP 工具 {self.tool.name} 时出错：{type(exc).__name__}: {exc}")
+            return ToolFailure(f"调用外部 MCP 工具 {self.remote_name} 时出错：{type(exc).__name__}: {exc}")
 
     @staticmethod
     def _content_to_text(content) -> str:
@@ -109,7 +130,7 @@ class McpTool(BaseTool):
         return {
             "type": "function",
             "function": {
-                "name": self.tool.name,  # 工具名（服务器起的）
+                "name": self.remote_name,  # 工具名（服务器起的）
                 "description": self.tool.description,  # 工具说明（服务器写的）
                 "parameters": {
                     "type": "object",

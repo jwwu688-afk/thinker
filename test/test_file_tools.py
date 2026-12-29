@@ -594,7 +594,8 @@ def test_partial_write_approval():
     run(FileRead().act("a", limit=1))
     conv = object.__new__(Conversation)
     conv._tool_manager = object.__new__(ToolManager)
-    conv._tool_manager.tools = {"file_write": FileWrite()}
+    conv._tool_manager.tools = {}
+    conv._tool_manager._register_tool("file_write", FileWrite())
     conv._ui_manager = Mock()
     conv._pre_tool_hooks = AsyncMock(return_value=None)
     conv._post_tool_hooks = AsyncMock(return_value="")

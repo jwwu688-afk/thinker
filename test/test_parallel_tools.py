@@ -65,7 +65,10 @@ class FakeTM:
         self.calls = []      # 开始执行的顺序
         self.completed = []  # 执行完成的顺序（并发时和开始顺序可能不同）
 
-    async def run_tool(self, name, **kwargs):
+    def resolve_tool(self, name):
+        return types.SimpleNamespace(name=name, readonly_hint=False, is_mcp=False)
+
+    async def run_tool(self, entry, **kwargs):
         target = kwargs.get("path", "")
         self.calls.append(target)
         await asyncio.sleep(self.delays.get(target, 0))

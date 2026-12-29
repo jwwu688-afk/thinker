@@ -27,11 +27,7 @@ class MCPServer:
         self.type = type_  # 连接类型（目前只支持 stdio）
         self.command = command  # 用哪个程序启动
         self.args = args  # 启动参数列表
-        # 【2026-11-13 第 33.5.2 轮】这个服务器额外需要的环境变量。
-        # 为什么现在才加：之前 client 里写死了 env=None（直接继承父进程），
-        # 配置里就算写了 env 也不会生效。要给自己加代理、设 API key 的服务器
-        # （比如走 HTTP 的搜索工具）只能去改系统环境变量，等于没配。
-        # 空字典表示"没有额外变量"，client 那边会走继承父进程的最短路径。
+        # 仅供此服务使用。在 SDK 默认环境上覆盖，不继承 Thinker 的其余变量。
         self.env: Dict[str, str] = dict(env or {})
 
     def __repr__(self):

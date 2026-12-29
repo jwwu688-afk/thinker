@@ -20,7 +20,7 @@
 # 上面说明：这段是照 MCP 官方文档的示例改的
 
 import asyncio  # 用来创建后台任务
-import os  # 【第 33.5.2 轮】合并子进程环境变量时要读当前进程的 os.environ
+import os
 import shutil  # 【第 30.1 轮】把配置里的裸命令（npx / python）解析成真实可执行路径
 import sys  # 【第 32 轮】打不开日志文件时，退回把 MCP 子进程的 stderr 交给它
 import time  # 【2026-11-30】失败信息里带上"这一台花了多久"，超时和真故障才好区分
@@ -29,7 +29,7 @@ from contextlib import AsyncExitStack  # "异步资源栈"：统一管理多个�
 from pathlib import Path  # 路径处理，用来判断配置文件在不在
 
 from mcp import ClientSession, StdioServerParameters, LoggingLevel  # MCP 官方库的几个核心类
-from mcp.client.stdio import stdio_client  # 专门负责"用标准输入输出方式连接"的函数
+from mcp.client.stdio import get_default_environment, stdio_client  # 专门负责"用标准输入输出方式连接"的函数
 
 from dotenv import load_dotenv  # 读取 .env
 
@@ -65,7 +65,22 @@ MCP_SERVER_TIMEOUT = 20.0
 #   删掉纯赚：不改变任何行为。
 
 
-def resolve_command(command: str) -> str:
+def build_server_environment(overrides: Dict[str, str]) -> Dict[str, str]:
+    """每个服务从 SDK 的安全默认值独立构建，凭据和代理只按服务显式传入。"""
+    env = get_default_environment()
+    if os.name == "nt":
+        # SDK 可能仅提供 TEMP。Windows 的命令脚本和临时文件还会用到这些变量。
+        for key in ("COMSPEC", "WINDIR", "TMP"):
+            value = os.environ.get(key)
+            if value and not value.startswith("()"):
+                env.setdefault(key, value)
+        # 避免 SDK 再合并默认值时同时出现 PATH 与 Path。
+        overrides = {key.upper(): value for key, value in overrides.items()}
+    env.update(overrides)
+    return env
+
+
+def resolve_command(command: str, path: Optional[str] = None) -> str:
     """把配置里的启动命令解析成"真正能被拉起来的那个文件"（2026-11-12 第 30.1 轮新增）
 
     为什么需要它（这是实测出来的坑，不是理论问题）：
@@ -86,7 +101,7 @@ def resolve_command(command: str) -> str:
     参数 command：配置里的 command，可能是裸名（npx）也可能是绝对路径。
     返回：解析到的路径；解析不到就返回原字符串。
     """
-    return shutil.which(command) or command
+    return shutil.which(command, path=path) or command
 
 
 class MCPClient:
@@ -111,6 +126,7 @@ class MCPClient:
         self.connections: Dict[str, ClientSession] = {}  # 名字 → 会话（成功的）
         self.failures: Dict[str, str] = {}  # 名字 → 失败原因（连接/握手失败的）
         self.tool_names: Dict[str, List[str]] = {}  # 名字 → 它提供的工具名（连上之后由 ToolManager 回填）
+        self.tool_notices: Dict[str, List[str]] = {}
         self.tool_errors: Dict[str, str] = {}  # 名字 → 取工具清单失败的原因（连上了但 list_tools 报错）
 
         # 【第 32 轮】把 MCP 子进程的 stderr 收进日志文件，别让它污染界面。
@@ -228,25 +244,14 @@ class MCPClient:
                 #   异常会一路抛到 get_connected()，导致所有外部工具都用不了，
                 #   甚至让程序启动阶段就报错。现在改成"坏的跳过，好的继续"。
                 #
-                # 【第 33.5.2 轮】支持配置文件里的 env（给单个服务器设代理 / API key）。
-                #   为什么要和 os.environ 合并、而不是直接传 server.env：
-                #     stdio_client 拿到 env 之后是**整体替换**子进程的环境，
-                #     只给 {"HTTPS_PROXY": ...} 会让子进程丢掉 PATH、SystemRoot、
-                #     APPDATA 这些必需变量——Windows 下最直接的表现就是"进程起不来"，
-                #     而且错误信息只会说连不上，极难定位。
-                #   没有配 env 时仍然传 None：少一次字典复制，语义上也更清楚
-                #     （None = 完全继承父进程）。
-                child_env = None
-                if server.env:
-                    child_env = {**os.environ, **server.env}
-
+                child_env = build_server_environment(server.env)
                 server_params = StdioServerParameters(
                     # 【第 30.1 轮】先解析成真实路径再启动：Windows 上 "npx" 会被
                     #   CreateProcess 补成 npx.exe（不存在），而 npm 装的是 npx.cmd。
                     #   不解析的话，配置一字不差也会连接失败。详见 resolve_command 的注释。
-                    command=resolve_command(server.command),  # 用哪个程序来启动它
+                    command=resolve_command(server.command, child_env.get("PATH")),  # 用哪个程序来启动它
                     args=server.args,  # 启动参数（比如要运行哪个 .py 文件）
-                    env=child_env  # 合并后的环境变量；None = 直接继承父进程
+                    env=child_env,
                 )
 
                 stdio_transport = await self.exit_stack.enter_async_context(
@@ -366,6 +371,8 @@ class MCPClient:
                 else:
                     # 0 个工具也要说清楚：那不是故障，是这个服务器确实只提供了资源/提示词
                     detail = f"{len(tools)} 个工具" if tools else "没有提供工具"
+                    for notice in self.tool_notices.get(name, []):
+                        detail += " · " + notice
                 items.append({"name": name, "state": "connected", "detail": detail})
             elif name in self.failures:
                 items.append({"name": name, "state": "failed", "detail": self.failures[name]})

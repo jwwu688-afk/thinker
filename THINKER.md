@@ -38,7 +38,7 @@ docs/优化记录/    每轮改动的详细记录
 thinker
 
 # 验证：全部离线（不联网、不消耗模型额度）
-#   39 个 Python 脚本一条命令跑完，末尾给"通过 / 假绿 / 失败"汇总和失败清单；
+#   40 个 Python 脚本一条命令跑完，末尾给"通过 / 假绿 / 失败"汇总和失败清单；
 #   --list 只看会跑哪些，-k 关键字 只跑匹配的。单项调试仍可直接 python test/xxx.py。
 python test/run_all.py
 python -m compileall -q src
@@ -137,7 +137,7 @@ argument-hint: [文件路径]
 - **注释用中文，解释"为什么"而不是"是什么"**。这是项目最重要的风格，每个非平凡的决定都要写清背景和踩过的坑。
 - 每个文件顶部有一段 `# =====` 包围的说明，讲这个文件在整体里负责什么。
 - 改动涉及行为时，注释里标注轮次，例如 `【2026-11-07 第 11 轮】`，方便对照 `docs/优化记录/`。
-- 自动化测试分两块：`test/` 下 39 个离线 Python 脚本（一条命令 `python test/run_all.py` 跑完并汇总，失败返回非 0），以及 `demo/plane/test/game.test.js`（Node 逻辑，要 `node`）。它们**都不联网、不消耗模型额度**——这是硬要求，因为跑一次回归就烧一次钱的话，没人会跑。**需要真调模型**的验证脚本不要提交进仓库，放到 `D:/workbuddy/` 下的临时目录里自测。
+- 自动化测试分两块：`test/` 下 40 个离线 Python 脚本（一条命令 `python test/run_all.py` 跑完并汇总，失败返回非 0），以及 `demo/plane/test/game.test.js`（Node 逻辑，要 `node`）。它们**都不联网、不消耗模型额度**——这是硬要求，因为跑一次回归就烧一次钱的话，没人会跑。**需要真调模型**的验证脚本不要提交进仓库，放到 `D:/workbuddy/` 下的临时目录里自测。
 - **MCP 配置的路径只有一个真源**：`tools/mcp_config.resolve_config_path()`。运行时（`MCPClient`）和命令行（`thinker mcp`）都调它。不要在别处再拼 `~/.thinker/mcp.json`，否则会出现"命令写进 A、程序读 B"。
 - **改配置用"严格读"，运行时用"容错读"，两者不要合并**：`mcp_config.load_config_dict()` 读不懂就抛错（保证不会把用户文件写坏）；`server_config.MCPConfig` 坏一条跳一条（保证程序能启动）。目标不同，混在一起两边都会做错。
 - 界面上的符号和颜色只能从 `ui/theme.py` 取，不要在各处硬编码。
@@ -203,7 +203,8 @@ print(f'有效行 {total}，注释 {c+doc}，占比 {(c+doc)/total:.0%}')
 - **hook 的输出解码要平台分支**：Windows 上 `cmd` 内建命令按控制台代码页（cp936）输出，而 `locale.getpreferredencoding()` 在本机返回 `utf-8`，直接用它会解出一串问号。`_decode_output()` 里先严格 UTF-8、失败再 `oem`/`mbcs`，改这块前先看测试里那条 `cmd echo 的中文正常`。
 - `mcp` 库 1.x 用 `inputSchema`、2.x 用 `input_schema`，`McpTool` 里做了双向回退，改这块要同时考虑两个版本。
 - **Windows 上启动外部命令必须走 `resolve_command()`**（`tools/mcp_client/client.py`）：`CreateProcess` 对裸命令只补 `.exe`，而 npm 装的是 `npx.cmd`，直接传 `"npx"` 会 `FileNotFoundError [WinError 2]`。配置文件里仍然存裸名（可移植），解析放在启动时（第 30.1 轮）。
-- **MCP 的连接结果靠四个字段串起来，改连接逻辑时别漏**：`MCPClient.connections`（连上了）、`failures`（连不上）、`tool_names`/`tool_errors`（连上了但取工具清单的结果，由 `ToolManager._register_mcp_tool` 回填）、`MCPConfig.skipped`（配置阶段就被跳过）。`/mcp` 只读这些字段，不自己去连——漏记一个，命令就会把"已连接"显示成"状态未知"，比没有这条命令更误导。
+- **MCP 工具按来源登记**。模型清单、审批、Hook 和子任务允许列表使用 `ToolRegistration.name`，调用 MCP 服务时使用工具原名。服务端自报的名称不能占用内置名称，包括暂未启用的 `skill`。
+- **`/mcp` 读取连接状态和工具登记结果**。`connections`、`failures`、`tool_names`、`tool_errors`、`tool_notices` 记录运行时状态，`MCPConfig.skipped` 记录配置阶段跳过的条目。服务环境由 `build_server_environment()` 单独构建，避免将宿主的全部环境变量传给服务。
 - `ToolManager` / `Conversation` / `HistoryManager` 全是单例 + 类属性，一次只能跑一个子 agent。做并行之前必须先去掉单例。
 - 上下文压缩会整体替换消息列表，导致前缀缓存失效；压缩动作应尽量落在缓存断点之后。
 - 斜杠命令只在 `Conversation._read_user_input()` 里拦一次，别在三个调用点各写一遍；拦截必须发生在 `add_message` 之前，否则命令自己会进历史、还会计费。

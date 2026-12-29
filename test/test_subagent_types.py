@@ -75,7 +75,9 @@ def bare_tool_manager(names):
     除 tools 字典之外都可以是空壳。
     """
     manager = object.__new__(ToolManager)
-    manager.tools = {name: FakeTool(name) for name in names}
+    manager.tools = {}
+    for name in names:
+        manager._register_tool(name, FakeTool(name))
     manager.register_mcp_task = None
     manager._ensure_mcp_registration = lambda: None
     return manager

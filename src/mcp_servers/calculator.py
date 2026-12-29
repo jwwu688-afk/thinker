@@ -14,10 +14,13 @@
 
 from typing import Any  # 类型标注工具（这里没用到，残留导入）
 import httpx  # 网络请求库（这里也没用到，是从天气服务器复制过来的残留）
-from mcp.server.fastmcp import FastMCP  # FastMCP：快速搭建 MCP 服务器的工具
+try:
+    from mcp.server.mcpserver import MCPServer  # MCP SDK 2.x
+except ModuleNotFoundError:
+    from mcp.server.fastmcp import FastMCP as MCPServer  # MCP SDK 1.x
 
-# Initialize FastMCP server
-mcp = FastMCP("calculator", log_level="WARNING")
+
+mcp = MCPServer("calculator", log_level="WARNING")
 # 创建一个名字叫 calculator 的服务器，只显示警告和错误日志
 
 
