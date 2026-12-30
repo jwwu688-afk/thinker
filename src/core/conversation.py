@@ -20,6 +20,7 @@ Conversation management with refactored UI components and history manager integr
 （上面这段是原作者的英文说明，意思是：对话管理，UI 拆成了独立组件，历史记录交给 HistoryManager 管）
 """
 
+import hashlib
 import asyncio  # 【2026-11-06 第 2 轮新增】摘要生成要把同步的接口调用丢到线程池，需要用到它
 import os  # 【第 13 轮】取当前目录，写进会话文件的 header
 import sys  # 【第 37 轮】外置工具输出失败时把告警打到 stderr
@@ -31,6 +32,10 @@ from core.api_client import APIClient, ThinkingChunk, ToolCallChunk  # 导入 AP
 from core.commands import REGISTRY, handle_command, is_command  # 【第 14 轮】斜杠命令：在消息进历史之前截下来；【第 16 轮】REGISTRY 供 Tab 补全
 from core.hooks import HookRunner  # 【第 32 轮】生命周期 hook（SessionStart / PreToolUse / PostToolUse / SessionEnd）
 from core.limits import MAX_TOOL_OUTPUT_CHARS  # 【第 9 轮】输出上限统一到一处，不再各处各写一个数
+from core.history.request_budget import (
+    ContextLimitError, RequestBudget, clip_transcript, fit_messages, message_cost, output_reserve,
+)
+from core.model_window import resolve_window_size
 from core.message_repair import repair_dangling_tool_calls  # 【第 37 轮】发请求前兜底补齐悬空工具调用
 from core.tool_output_store import save_tool_output, session_key_from_store  # 【第 37 轮】长工具输出落盘，留路径给模型回读
 # 【2026-11-12 第 33 轮】工作模式：四档定义、循环切换、给模型看的提示文案。
@@ -951,15 +956,13 @@ class Conversation:
         返回值含义见 _recursive_message_handling 的说明。
         """
 
-        # Check for auto compression
-        await self._history_manager.auto_messages_compression()  # 问一句："是不是该压缩了？"需要就压
-
-        request = {
-            "messages": self._get_messages_with_cache_mark(),  # 全部对话消息（带缓存标记）
-            # Only the main agent receives the `task` tool; sub-agents cannot delegate.
-            # 翻译：只有主 agent 能拿到 task 工具，子 agent 拿不到，所以没法继续往下派活
-            "tools": await self._get_available_tools(),  # 我能用的所有工具清单
-        }
+        tools = await self._get_available_tools()
+        try:
+            messages = await self._prepare_messages(tools)
+        except ContextLimitError as error:
+            self._ui_manager.print_error(str(error))
+            return False
+        request = {"messages": messages, "tools": tools}
 
         # 【第 18 轮】子 agent 可以自带模型（md 里写 model: xxx）。
         #   为什么不直接改 self._api_client.model：那是全局状态，子 agent 结束后
@@ -1157,9 +1160,7 @@ class Conversation:
         }
         self.add_message(assistant_message)  # 存进历史
 
-        # Check for auto compression
-        await self._history_manager.auto_messages_compression()  # 又变长了，再检查一次要不要压缩
-
+        # 等整批工具回执写完，在下一次实际发送前统一判断预算。
         # Handle tool calls
         if hasattr(response_message, 'tool_calls') and response_message.tool_calls is not None and len(response_message.tool_calls) > 0:
             # 情况 A：模型要用工具（可能一次要用好几个）
@@ -1271,36 +1272,46 @@ class Conversation:
 
         这个方法是"摘要生成器"，在 __init__ 里交给 HistoryManager。
         上下文快满时，HistoryManager 会调用它，用返回的摘要替换掉被删掉的旧消息。
-        调模型失败时异常会往上抛，由 HistoryManager 捕获并退回"直接删除"。
+        调模型失败时由 HistoryManager 保留原历史。
         """
-        transcript = self._messages_to_transcript(messages)  # 先把消息拼成一段可读的文字
-        if not transcript.strip():  # 什么都没有就不浪费一次请求了
+        model = self._api_client.summary_model
+        window = resolve_window_size(model)
+        system = {"role": "system", "content": [{"type": "text", "text": SUMMARY_SYSTEM_PROMPT}]}
+        limit = window - output_reserve(window) - message_cost([system]) - 16
+        if limit <= 0:
             return ""
+        transcript = self._messages_to_transcript(messages, max_chars=min(24000, limit))
+        if not transcript.strip():
+            return ""
+        request = {"messages": [
+            system,
+            {"role": "user", "content": [{"type": "text", "text": transcript}]},
+        ]}
+        RequestBudget(window, 0).check(request["messages"], "摘要输入过大")
 
-        request = {
-            "messages": [
-                {"role": "system", "content": [{"type": "text", "text": SUMMARY_SYSTEM_PROMPT}]},
-                # 系统提示词：告诉模型"你的任务是把下面这段对话压缩成摘要"
-                {"role": "user", "content": [{"type": "text", "text": transcript}]},
-                # 用户消息：真正要压缩的对话内容
-            ]
-        }
+        # 只缓存当前任务最近一次成功的摘要。同一前缀在发送重试时只付一次费用。
+        key = (model, hashlib.sha256(transcript.encode("utf-8")).digest())
+        cached = self.context.last_summary
+        if cached and cached[0] == key:
+            return cached[1]
 
         loop = asyncio.get_running_loop()  # 拿到当前的事件循环
-        message, token_usage = await loop.run_in_executor(
+        message, _ = await loop.run_in_executor(
             None,
             self._api_client.get_completion,
             request,
-            self._api_client.summary_model,  # 【第 6 轮】摘要单独用（更便宜的）模型
+            model,
         )
         # 为什么要用 run_in_executor？
         #   get_completion 是"同步"的（会一直等到接口返回）。
         #   直接在异步函数里调用，会把整个事件循环卡住，界面就不动了。
         #   丢到线程池里跑，界面上还能继续转圈。
 
-        if token_usage:  # 这次调用也花了钱，记一笔
-            self._history_manager.update_token_usage(token_usage)
-        return message.content or ""  # 返回摘要正文
+        # APIClient 已累计摘要费用。摘要窗口的 usage 不覆盖主对话的用量。
+        summary = (message.content or "").strip()
+        if summary:
+            self.context.last_summary = (key, summary)
+        return summary
 
     def _messages_to_transcript(self, messages, max_chars: int = 24000) -> str:
         """把消息列表拼成一段"人能看懂"的文字，用来喂给摘要模型（第 2 轮新增）
@@ -1334,11 +1345,7 @@ class Conversation:
 
         transcript = "\n".join(lines)  # 拼成整段
 
-        if len(transcript) > max_chars:  # 太长的话摘要模型自己也读不完
-            head = transcript[: int(max_chars * 0.7)]  # 留开头 70%（通常是目标和背景）
-            tail = transcript[-int(max_chars * 0.3):]  # 留结尾 30%（通常是最新的进展）
-            transcript = head + "\n... [middle omitted] ...\n" + tail
-        return transcript
+        return clip_transcript(transcript, max_chars)
 
     async def shutdown(self):
         """程序退出前收尾（2026-11-06 第 2 轮新增）
@@ -1352,34 +1359,30 @@ class Conversation:
         await self._run_session_end_hooks()
         await self._tool_manager.shutdown()
 
+    async def _prepare_messages(self, tools):
+        """按本次实际工具定义、当前历史页和模型窗口估算，不改 API 费用。"""
+        history = self._history_manager
+        budget = RequestBudget.for_tools(history.model_window, tools)
+        messages = self._get_messages_with_cache_mark()
+        tokens = message_cost(messages) + budget.tools
+        if tokens <= budget.input_limit:
+            # 常规压力沿用原有层级。先拿到真实回执再做判断。
+            action = await history.auto_messages_compression(request_tokens=tokens)
+            if action == "projection":
+                messages = self._mark_request(history.get_projection())
+            elif action == "refresh":
+                messages = self._get_messages_with_cache_mark()
+            else:
+                return messages
+        elif sum(m["role"] == "user" for m in messages) > 3:
+            messages = self._mark_request(history.get_projection())
+        return await fit_messages(history, messages, budget)
+
     def _get_messages_with_cache_mark(self):
-        """给消息打"提示词缓存"断点（2026-11-06 第 6 轮重写）
+        return self._mark_request(self._history_manager.get_current_messages())
 
-        【第 37 轮补充】这里也顺手调用 repair_dangling_tool_calls：
-          它是"发请求前的最后一道闸"，不管历史是从磁盘恢复还是在内存里
-          被中途打断，只要存在悬空 tool_call，都会在副本里补上合成回执。
-
-        原来的写法有两个问题：
-          1. 不管什么接口都往消息里塞 cache_control。这是 Anthropic 的私有字段，
-             发给 OpenAI 官方接口会直接报 400（Unrecognized request argument）。
-          2. 只给"最后一条消息"打一个点。系统提示词这种"每轮都一样"的内容
-             反而没被单独标记，白白浪费了命中率最高的那一段。
-
-        现在改成：
-          - 只有支持缓存的接口才打标记（Anthropic / 模型名含 claude / 显式开启）
-          - 打两个断点：系统提示词（永远命中）+ 最后一条消息（增量命中）
-          - 最多 4 个（Anthropic 的上限，多了会被拒绝）
-        """
-        # 【2026-11-09 五层压缩第 2 批】按需用「只读投影」替代完整历史：
-        #   占用落在 [micro_threshold, collapse_threshold)（0.90~0.95，即 L4 档）时，
-        #   用 get_projection() 拿压缩视图发给模型，底层存储一字不动。
-        #   这是 L4 Context Collapse 的落地——不改数据、只换视角。
-        #   一旦 >= collapse_threshold（0.95），就交给 auto_messages_compression 的 L5
-        #   调模型全量摘要（真删存储），投影自动退场。
-        if self._history_manager.should_use_projection():
-            messages = self._history_manager.get_projection()
-        else:
-            messages = self._history_manager.get_current_messages()  # 取出全部消息（是一份副本，随便改）
+    def _mark_request(self, messages):
+        """修复工具配对并标记缓存断点，只修改待发送的副本。"""
         # 【2026-12-26 第 37 轮】发请求前兜底补齐悬空 tool_call：
         #   恢复场景已在 load_messages_for_resume 里修过；这里再兜一次，是为了覆盖
         #   "运行中工具执行被打断、但 assistant(tool_calls) 已进了内存历史"的情况。

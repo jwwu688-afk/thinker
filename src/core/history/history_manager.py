@@ -275,45 +275,20 @@ class BaseHistoryManager(ABC):
     def get_current_messages(self) -> Any:
         pass
 
-    async def auto_messages_compression(self) -> None:
-        # 这是个"已经写好"的普通方法，子类可以直接用
-        # 逻辑很简单：先问"要不要压缩"，要就压
-        # 【2026-11-06 第 2 轮优化】从同步改成异步（async）：
-        #   因为现在压缩时会调用大模型生成摘要，而调模型是异步操作。
-        #   调用方也要相应加上 await（conversation.py 的两处已同步修改）。
-        #
-        # 【2026-11-06 第 9 轮修复】压缩后会挂一个"已处理"标记（见下面几行）。
-        #   为什么必须挂？
-        #     压缩不会改变 history_token_usage[-1] 里那个"上一轮请求用了多少"，
-        #     所以 _requires_compression() 压完还是 True。
-        #     而 Conversation._run_one_iteration 在一轮里会调这个方法两次
-        #     （请求前一次、收到回复后又一次），下一次迭代还要再调。
-        #     结果就是：一旦过线，就会连续压好几次，每次都真调一次摘要模型——
-        #     钱花了、消息也被多删了。
-        #   现在压完就标记"这份用量已经处理过"，直到下一次真正的请求
-        #     更新用量（update_token_usage 会把标记清掉）才允许再压。
-        #
-        # 【2026-11-09 五层压缩】压缩从「一跳到底」改成「四档区间映射、落点直做」：
-        #   原来 _requires_compression() 一旦判真，就直接 _compress_current_message()
-        #   （调摘要模型，最贵的手段）。现在按"压力"分层，四档阈值真正参与判断：
-        #     占用 < 0.80            → 不压缩
-        #     占用 [0.80, 0.85)      → 只做 L2（Snip 剪中间）
-        #     占用 [0.85, 0.90)      → 只做 L3（Microcompact 二次瘦身）
-        #     占用 [0.90, 0.95)      → 只做 L4（Context Collapse 只读投影）
-        #     占用 >= 0.95           → 只做 L5（调模型全量摘要，兜底）
-        #   关键：「落点直做」——落在哪档就只做那一档，不从低层往上爬、也不叠加。
-        #   这是"区间映射"的字面语义：压力多大，就上对应重量的那一种手段。
-        #   四档均已接入：L3 第 3 批、L4 第 2 批（2026-11-09）。其中 L4 的"落点"在
-        #   压缩链里故意留空——它不改存储，实际生效点在发请求路径
-        #   （conversation._get_messages_with_cache_mark 里按 should_use_projection 取投影）。
-        if self._compressed_for_current_usage:  # 这份用量已经压过了
-            return
-        if not self._requires_compression():  # 低于 0.8 总闸，不用压
-            return
+    async def auto_messages_compression(self, request_tokens: Optional[int] = None) -> Optional[str]:
+        """按请求估值选压缩层。无参数调用沿用旧账本和同轮去重规则。
 
-        # 根据当前占用比例，直接算出「这一轮该做哪一层」（落点直做，不爬层）。
-        # tier 语义：1=L2, 2=L3, 3=L4, 4=L5。四档阈值在此真正生效。
-        ratio = self._current_usage_ratio()
+        返回 projection 时发送只读投影，refresh 时重取已经处理过的历史。
+        """
+        if request_tokens is None:
+            if self._compressed_for_current_usage or not self._requires_compression():
+                return
+            ratio = self._current_usage_ratio()
+        else:
+            # 每次发送都有新工具清单和回执。上轮处理标志只适用于旧用量。
+            ratio = request_tokens / self._model_max_tokens
+            if not self._compress_threshold or ratio <= self._compress_threshold:
+                return
         if ratio < self._snip_threshold:
             tier = 1
         elif ratio < self._micro_threshold:
@@ -328,29 +303,31 @@ class BaseHistoryManager(ABC):
             # ② L2：零成本剪中间（保头 + 尾47，剪中间换占位，不调模型）。
             # 循环剪到「够用」或「没得剪」：L2 内部自己降到位，因为这一档只有它可用。
             for _ in range(len(self.messages_history[-1])):
-                if not self._requires_compression():  # 每剪一次就重新判断，够用了就停
+                if request_tokens is None:
+                    enough = not self._requires_compression()
+                else:
+                    enough = request_tokens <= self._compress_threshold * self._model_max_tokens
+                if enough:
                     self._compressed_for_current_usage = True
-                    return
+                    return "refresh"
+                before = estimate_messages_tokens(self.messages_history[-1]) if request_tokens is not None else 0
                 if not self._snip_oldest_round():  # 没得剪了，退出本层
                     break
-        # ③ L3（tier == 2，占用 0.85~0.90）：旧工具结果二次瘦身（不调模型）。
-        #   对「较早」的大工具输出（超过 8000 字符）掐头留尾压到 8000，最近 3 条保持完整。
-        #   这是「不删消息、只缩短单条体积」的手段，和 L2 的「删消息条数」互补。
+                if request_tokens is not None:
+                    request_tokens += estimate_messages_tokens(self.messages_history[-1]) - before
+        # L3 只折叠较早的可重复读取结果，按调用组保护最近的并行回执。
         elif tier == 2:
             self._microcompact_tool_outputs()
-        # ④ L4（tier == 3，占用 0.90~0.95）：这里「故意留空」，不做任何事。
-        #   为什么留空？因为 L4 是「只读投影」，它不改 messages_history 存储，
-        #   而是「发请求时换个压缩视图」。这个动作不在压缩链里做，而是由
-        #   conversation.py 的 _get_messages_with_cache_mark 在发请求前通过
-        #   should_use_projection() 判断后调用 get_projection() 完成。
-        #   所以 tier == 3 这一档「落点」的活，其实已经被发请求路径接走了，
-        #   压缩链里自然无事可做——留空即是正确行为，不是没实现。
-        #
+        elif tier == 3:
+            # 请求方决定是否改用只读投影。
+            self._compressed_for_current_usage = True
+            return "projection"
         elif tier == 4:
             # ⑤ L5：压力已到 0.95，才调模型做全量摘要（最贵，兜底）。
             await self._compress_current_message()
 
         self._compressed_for_current_usage = True  # 本轮用量已处理，不再重复压
+        return "refresh"
 
     @abstractmethod
     def _requires_compression(self) -> bool:
@@ -465,6 +442,10 @@ class HistoryManager(BaseHistoryManager):
         """
         self._summarizer = summarizer
 
+    @property
+    def model_window(self):
+        return self._model_max_tokens
+
     def update_window_for_model(self, model_name: str) -> Tuple[int, int, bool]:
         """按新模型名重算上下文窗口（2026-12-26 第 37 轮新增）
 
@@ -479,7 +460,7 @@ class HistoryManager(BaseHistoryManager):
 
         边界：模型名不在表里 → resolve_window_size 返回默认 200*1024；
              只改 _model_max_tokens，不会顺带清历史、不会触发压缩，
-             下一轮请求前 auto_messages_compression() 会按新比例自然判断。
+             下次发送按当前消息量和新窗口重算。
         """
         old_window = self._model_max_tokens  # 先记下旧值，供调用方做前后对比
         if not getattr(self, "_window_auto", False):  # 显式固定模式：不跟随
@@ -888,6 +869,10 @@ class HistoryManager(BaseHistoryManager):
         tail_start = len(current_messages) - 47  # 尾巴想从这开始保留
         tail_start = align_top_cut(current_messages, tail_start)  # 刀口对齐到安全位置（可能往前挪）
 
+        users = self._get_user_message_indices(current_messages)
+        if users and first_user_index < users[-1] < tail_start:
+            return False
+
         # —— 防一手：如果"尾"的起点比"头"的末尾还靠前（说明头和尾重叠了），说明消息其实没多到需要剪 ——
         head_end = first_user_index + 1  # "头"占用的最后一位下标（开区间）
         if tail_start <= head_end:
@@ -951,15 +936,15 @@ class HistoryManager(BaseHistoryManager):
 
         # 找出所有 tool 消息的下标，再从右往左数 keep_recent 条，得到"要保留完整"的边界。
         tool_indices = [i for i, msg in enumerate(current_messages) if _role(msg) == Role.TOOL]
-        if len(tool_indices) <= keep_recent:
+        if keep_recent <= 0 or len(tool_indices) <= keep_recent:
             return False  # 工具结果总共就 <= keep_recent 条，没有"较早的"可压
 
-        # 最近 keep_recent 条工具结果的下标集合（这些保持原样）。
-        recent_tool_indices = set(tool_indices[-keep_recent:])
+        # 一批并行工具可能超过 keep_recent 条，保留整批。
+        start = align_top_cut(current_messages, tool_indices[-keep_recent])
 
         changed = False  # 记录本轮是否真的压过任何一条
         for i, msg in enumerate(current_messages):
-            if i in recent_tool_indices or _role(msg) != Role.TOOL:
+            if i >= start or _role(msg) != Role.TOOL:
                 continue  # 最近几条或非 tool 消息，跳过
 
             # —— 关键判断：这个工具的结果能不能安全折叠成"重跑即可" ——

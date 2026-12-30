@@ -15,6 +15,7 @@ class AgentContext:
     is_subagent: bool = False
     interrupted: bool = False
     model: Optional[str] = None
+    last_summary: Optional[tuple[tuple[str, bytes], str]] = field(default=None, repr=False)
     todos: list = field(default_factory=list)
     read_files: dict[str, "_ReadRecord"] = field(default_factory=dict)
 
