@@ -228,7 +228,8 @@ thinker
 | `file_grep` | 按**内容**搜索 | 支持 `include` 限定文件类型 |
 | `cmd_runner` | 执行 shell 命令 | 长输出分别保存 stdout 和 stderr，回执提供预览和路径；命中查找类命令时会提示改用 `file_glob` |
 | `todo_write` | 待办清单 | 让模型把多步任务列出来，减少中途跑偏 |
-| `task` | 派子 Agent | 独立上下文跑一个子任务，只回结论 |
+| `task` | 派子 Agent | 独立上下文执行，免审批只读调研可显式传 `background=true` |
+| `task_result` | 查询后台任务 | 按本会话内的任务 ID 取状态或报告，检查读取版本 |
 | `smart_context_cropper` | 裁剪上下文 | 主动丢弃无关历史 |
 
 **文件写入保护**。新建文件使用 UTF-8。修改已有文件时，两个写工具保留可识别的原编码、UTF-8 BOM 和统一的换行风格。写入前会校验原始字节，同目录临时文件写完并同步后再次校验，最后原子替换。遇到编码失败、只读属性、多硬链接或目标版本变化时停止写入。
@@ -297,6 +298,7 @@ MCP 工具在 plan 下的处理也照 Claude Code：服务器用 `annotations.re
 | `/resume` | 列出本项目历史会话，输编号切过去 |
 | `/init [--global] [--force] [--here]` | 生成 / 更新 `THINKER.md` 骨架 |
 | `/compact` | 立刻压缩一次上下文（不等 80%，会调一次摘要模型，**花钱**） |
+| `/tasks` | 后台任务列表。`/tasks show ID` 查看报告，`/tasks cancel ID` 取消单项 |
 | `/clear` | 清空上下文并开一个新会话（旧会话文件保留，可 `/resume` 回去） |
 | `/clean` | 清理旧会话存档：列出占用 → 选「压缩归档」（默认，数据不丢）或「删除」（二次确认）。见[数据存在哪](#数据存在哪) |
 | `/agents` | 列出内置子 agent 类型、工具白名单与模型 |
@@ -449,6 +451,22 @@ SDK 在建流时最多重试一次。只有 HTTP 400 或 422 明确指出流参�
 
 运行 `python test/test_command_logs.py` 可以复现两种长度的日志、恢复与清理流程。详见 [第 47 轮记录](docs/优化记录/47-第47轮-命令原文预览与分段回读.md)。
 
+### 第 48 轮的后台只读任务
+
+切到计划模式后可以试试：“请在后台派一个 explore，查命令行入口和参数解析位置。你先看 README，等我问时再取回后台报告。”
+
+启动时会收到任务 ID，你可以继续对话。在终端用以下命令管理本次会话的后台任务。
+
+| 命令 | 用途 |
+| --- | --- |
+| `/tasks` | 查看 ID、状态、已用预算和任务说明 |
+| `/tasks show <ID>` | 本地查看报告和文件变化提示 |
+| `/tasks cancel <ID>` | 只取消指定任务 |
+
+模型通过 `task(background=true)` 提交，再通过 `task_result(task_id=任务ID)` 取回。后台支持免审批的内置 explore、plan 和 code-reviewer。已经读取的文件发生变化时，取回报告会提示复核。切换会话、清空或退出会取消未完成项。任务表保留在当前进程和当前会话中，每个会话最多登记 100 项。
+
+运行 `python test/test_background_tasks.py` 可离线验证主会话继续工作、单项取消与切换隔离。详见 [第 48 轮记录](docs/优化记录/48-第48轮-后台只读任务与任务管理.md)。
+
 ---
 
 ## 接入 MCP 外部工具
@@ -572,7 +590,7 @@ thinker mcp add duckduckgo -e HTTPS_PROXY=http://127.0.0.1:7890 -- C:/tools/duck
 │   ├── ui/                     # 显示与输入（theme 管配色符号，见 ui/README.md）
 │   └── mcp_servers/            # 示例 MCP 服务器（weather / calculator）
 ├── demo/plane/                 # 用 Thinker 写的浏览器小游戏（零依赖，含 Node 逻辑回归）
-├── test/                       # 46 个脚本式回归（不是 pytest）：压缩 / mcp / hooks / 模式 / 技能 / 会话 / 清理
+├── test/                       # 47 个脚本式回归（不是 pytest）：压缩 / mcp / hooks / 模式 / 技能 / 会话 / 清理
 ├── docs/
 │   ├── ROADMAP.md              # 还有什么没做、为什么这么排
 │   └── 优化记录/                # 49 份逐轮改动记录（含根因分析）
@@ -588,7 +606,7 @@ thinker mcp add duckduckgo -e HTTPS_PROXY=http://127.0.0.1:7890 -- C:/tools/duck
 
 ## 验证
 
-`test/` 下现在有 **46 个脚本**（都不是 pytest，直接 `python test/xxx.py`，靠打印的 ✓ 和退出码判定结果）。**全部可跑、全部离线**——不联网、不消耗模型额度。
+`test/` 下现在有 **47 个脚本**（都不是 pytest，直接 `python test/xxx.py`，靠打印的 ✓ 和退出码判定结果）。**全部可跑、全部离线**——不联网、不消耗模型额度。
 
 一条命令跑完全部，末尾给汇总：
 

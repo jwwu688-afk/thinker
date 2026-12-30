@@ -948,6 +948,13 @@ async def cmd_compact(conversation, args: str) -> None:
 # 七、/clear —— 清空上下文并开一个新会话（第 14.5 轮）
 # =============================================================================
 
+async def cmd_tasks(conversation, args: str) -> None:
+    from core.background import control
+
+    result = await control(conversation.context, args)
+    conversation._ui_manager.print_info(str(result))
+
+
 async def cmd_clear(conversation, args: str) -> None:
     """/clear —— 清空上下文，同时换一个新的会话文件
 
@@ -1648,6 +1655,7 @@ register(CommandSpec("clean", "/clean", "清理旧会话：压缩归档（默认
 register(CommandSpec("init", "/init [--global] [--force] [--here]", "生成 / 更新项目记忆骨架", cmd_init))
 register(CommandSpec("cost", "/cost", "本次会话的花费与缓存命中", cmd_cost))
 register(CommandSpec("compact", "/compact", "立刻压缩上下文（不等 80%）", cmd_compact))
+register(CommandSpec("tasks", "/tasks [show|cancel ID]", "后台任务列表、show <ID> 看结果、cancel <ID> 取消", cmd_tasks))
 register(CommandSpec("clear", "/clear", "清空上下文并开一个新会话", cmd_clear))
 register(CommandSpec("agents", "/agents", "列出子 agent 类型（同时重新扫描目录）", cmd_agents))
 # 【第 33 轮】工作模式。放在 /agents 后面、/mcp 前面：

@@ -89,7 +89,7 @@ READ_ONLY_TOOLS = {
 }
 
 # 待办会改变共享状态，仍按原有免审批规则处理，但不参与并发。
-_LOW_RISK_TOOLS = READ_ONLY_TOOLS | {"todo_write"}
+_LOW_RISK_TOOLS = READ_ONLY_TOOLS | {"todo_write", "task_result"}
 PARALLEL_TOOLS = frozenset({"file_read", "file_glob", "file_grep"})
 
 # 会改磁盘的工具：默认模式下这一版一律要问
@@ -126,6 +126,7 @@ _MEMORY_TOOLS = {
 # 在计划模式下变成"要用户点确认"。漏加的后果不严重（多问一次），
 # 但会让"内置工具不用问"这个预期悄悄失效。
 BUILTIN_TOOLS = READ_ONLY_TOOLS | WRITE_TOOLS | {
+    "task_result",
     "cmd_runner", "task", "skill", "todo_write", "smart_context_cropper",
 }
 

@@ -390,6 +390,9 @@ class FileRead(BaseTool):
         if isinstance(result, str):
             return result
         key, record, output = result
+        observer = current_context().background_observer
+        if observer is not None:
+            observer.observe(key, record)
         previous = records.get(key)
         if previous and record.digest is not None and previous.digest == record.digest and previous.complete:
             return output

@@ -265,6 +265,14 @@ class TaskScheduler:
     def cancel_session(self, session_id):
         return sum(job.cancel() for (sid, _), job in self._jobs.items() if sid == session_id)
 
+    def retire_session(self, session_id):
+        """切换会话后释放旧报告。底层阻塞操作仍由 _operations 跟踪至退出。"""
+        self.cancel_session(session_id)
+        self._spent.pop(session_id, None)
+        for key in list(self._jobs):
+            if key[0] == session_id:
+                del self._jobs[key]
+
     def spent(self, session_id):
         return self._spent.get(session_id, 0)
 
@@ -309,6 +317,9 @@ class TaskScheduler:
 
         try:
             if owner:
+                guard = current_context().background_guard
+                if guard:
+                    guard()
                 owner.step(units)
             loop = asyncio.get_running_loop()
             future = loop.run_in_executor(None, copy_context().run, invoke)

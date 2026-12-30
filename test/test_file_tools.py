@@ -638,7 +638,7 @@ def test_tool_manager_registration():
     from tools.skill import skill_manager
 
     root = setup_workspace()
-    required = ["smart_context_cropper", "todo_write", "task", "cmd_runner",
+    required = ["smart_context_cropper", "todo_write", "task", "task_result", "cmd_runner",
                 "file_read", "file_write", "file_edit", "file_glob", "file_grep"]
     with patch.object(skill_manager, "global_skills_dir", return_value=root / "global"), \
             patch.object(skill_manager, "project_skills_dir", return_value=root / "project"), \
@@ -654,7 +654,8 @@ def test_tool_manager_registration():
         ToolManager._instance = None
         ToolManager._initialized = False
         manager = ToolManager()
-        assert list(manager.tools) == required[:3] + ["skill"] + required[3:], list(manager.tools)
+        anchor = required.index("cmd_runner")
+        assert list(manager.tools) == required[:anchor] + ["skill"] + required[anchor:], list(manager.tools)
 
 
 def run_all_tests():

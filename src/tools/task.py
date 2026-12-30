@@ -36,7 +36,9 @@ class Task(BaseTool):
     def get_tool_name():
         return "task"  # 在模型眼里的名字
 
-    async def act(self, description, prompt, subagent_type):
+    async def act(self, description, prompt, subagent_type, background=False):
+        if background is not False:
+            return ToolFailure("后台任务必须由主会话检查权限后提交。")
         # description：三五句话说明"这是个什么活"（给界面显示用）
         # prompt：详细的活儿说明书（子 agent 真正看的是这个）
         # subagent_type：要哪种类型的子 agent（用 list_types() 取当前登记了哪些）
@@ -123,6 +125,12 @@ class Task(BaseTool):
                         "prompt": {
                             "type": "string",
                             "description": "要交给子 agent 执行的详细任务说明"  # 详细的任务说明
+                        },
+                        "background": {
+                            "type": "boolean",
+                            "description": "默认 false。独立只读调研可显式设为 true，立即获得任务 ID。"
+                                           "仅限免审批的内置只读类型。需要结论时用 task_result 查询，"
+                                           "运行中请先继续其他工作，避免循环轮询。"
                         },
                         "subagent_type": {
                             "type": "string",
@@ -222,9 +230,36 @@ class Task(BaseTool):
 
 使用说明：
 1. 独立的只读任务可在同一条回复中连续发出 task 调用。explore、plan、code-reviewer 在权限允许时最多并行运行两个。依赖其他任务结论时先等回执，再发起下一步。需要审批、写入或通用权限时依次执行。
-2. agent 干完只会返回一条消息给你。它的结果用户是看不到的。要把结果展示给用户，你得自己再用文字总结一遍
-3. 每次调用都是独立的、无状态的。你没法再追问它，它也没法在汇报之外联系你。所以你的 prompt 里必须写清楚要做什么、要返回什么信息，越详细越好
+2. 默认等待报告。独立调研可用 background=true，稍后用 task_result 取回，向用户总结前核对变更。
+3. 子任务独立运行。prompt 要写清目标、范围和返回格式。
 4. agent 的输出一般可以信任
 5. 明确告诉它你是要它写代码还是只做调研（搜索、读文件等），因为它不知道用户的意图
         """.strip()
 
+
+
+class TaskResult(BaseTool):
+    """只查询当前主会话已有的后台任务。"""
+
+    @staticmethod
+    def get_tool_name():
+        return "task_result"
+
+    async def act(self, task_id=None, **extra):
+        if extra:
+            return ToolFailure("task_result 只接受 task_id。")
+        from core.agent_context import current_context
+        from core.background import lookup
+
+        return await lookup(current_context(), task_id)
+
+    def json_schema(self):
+        return {"type": "function", "function": {
+            "name": self.get_tool_name(),
+            "description": "按后台 task 返回的 ID 查询当前会话的状态和结果。尚未完成时立即返回状态，请勿循环轮询。",
+            "parameters": {"type": "object", "properties": {"task_id": {"type": "string"}},
+                           "required": ["task_id"], "additionalProperties": False},
+        }}
+
+    def get_status(self):
+        return ""

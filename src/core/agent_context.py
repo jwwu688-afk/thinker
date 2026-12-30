@@ -2,9 +2,11 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
+from uuid import uuid4
 
 if TYPE_CHECKING:
+    from core.background import BackgroundTask
     from core.task_scheduler import TaskHandle
     from core.foreground import StreamControl
     from tools.file_tools import _ReadRecord
@@ -22,6 +24,10 @@ class AgentContext:
     last_summary: Optional[tuple[tuple[str, bytes], str]] = field(default=None, repr=False)
     todos: list = field(default_factory=list)
     read_files: dict[str, "_ReadRecord"] = field(default_factory=dict)
+    scheduler_key: str = field(default_factory=lambda: uuid4().hex, repr=False)
+    background_tasks: dict[str, "BackgroundTask"] = field(default_factory=dict, repr=False)
+    background_guard: Optional[Callable[[], None]] = field(default=None, repr=False)
+    background_observer: Optional["BackgroundTask"] = field(default=None, repr=False)
 
     @classmethod
     def child(cls, agent=None):

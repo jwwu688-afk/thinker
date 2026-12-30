@@ -24,7 +24,7 @@ from tools.cmd_runner import CmdRunner  # 导入命令执行工具
 from tools.file_tools import FileRead, FileWrite, FileEdit, FileGlob, FileGrep  # 【第 8 轮】五个文件专用工具
 from tools.mcp_tool import McpTool, mcp_tool_name  # 导入"MCP 工具包装器"（把外部工具包成我们能用的样子）
 from tools.smart_context_cropper import SmartContextCropper  # 导入上下文裁剪工具
-from tools.task import Task  # 导入子任务工具（让模型能派活）
+from tools.task import Task, TaskResult  # 导入子任务工具（让模型能派活）
 from tools.todo_write import TodoWrite  # 导入待办清单工具
 from .mcp_client.client import MCPClient  # 导入 MCP 客户端（负责连外部服务器）
 
@@ -98,6 +98,7 @@ class ToolManager:
             self._register_tool(SmartContextCropper.get_tool_name(), SmartContextCropper())  # 登记裁剪工具
             self._register_tool(TodoWrite.get_tool_name(), TodoWrite())  # 登记待办工具
             self._register_tool(Task.get_tool_name(), Task())  # 登记子任务工具
+            self._register_tool(TaskResult.get_tool_name(), TaskResult())
             # 【2026-11-10 第 21 轮】技能工具**按需**登记：磁盘上一个技能都没有时不登记。
             #   为什么不像别的工具那样无条件登记：
             #     工具的 description 字段每一轮请求都要发，而 skill 的说明书里

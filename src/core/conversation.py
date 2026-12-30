@@ -21,6 +21,7 @@ Conversation management with refactored UI components and history manager integr
 """
 
 import hashlib
+from functools import partial
 import asyncio  # 【2026-11-06 第 2 轮新增】摘要生成要把同步的接口调用丢到线程池，需要用到它
 import os  # 【第 13 轮】取当前目录，写进会话文件的 header
 import sys  # 【第 37 轮】外置工具输出失败时把告警打到 stderr
@@ -88,7 +89,7 @@ __all__ = ["Conversation", "READ_ONLY_TOOLS"]
 #   写进 __all__ 等于告诉静态检查：这是我故意留着给外面用的，别报。
 
 
-_MAIN_AGENT_ONLY = frozenset({"task", "skill", "todo_write"})
+_MAIN_AGENT_ONLY = frozenset({"task", "task_result", "skill", "todo_write"})
 
 
 
@@ -402,6 +403,7 @@ class Conversation:
         todos = restored_todos(restored)
         messages = [self.build_system_message()] + restored
         estimated = self._history_manager.seed_usage_from_messages(messages)
+        self._cancel_background()
         self._history_manager.messages_history[-1] = messages
         self._session = store
         self._context = new_session_context(todos)
@@ -432,6 +434,7 @@ class Conversation:
         """
         if self.is_subagent:
             raise RuntimeError("子任务不能清空主会话。")
+        self._cancel_background()
         old_path = getattr(getattr(self, "_session", None), "path", None)
 
         # 【第 21.7 轮】不再立刻建新文件，和启动时一样懒创建：
@@ -886,6 +889,25 @@ class Conversation:
         if content and content.strip() and not self.is_subagent:
             self.add_message({"role": "assistant", "content": content + f"\n\n[{reason}]"})
 
+    def _background_active(self):
+        return not self.is_subagent and any(
+            job.handle.record.ended_at is None for job in self.context.background_tasks.values()
+        )
+
+    async def _live_chunks(self, iterator, esc):
+        if self._background_active():
+            from core.background import parent_chunks
+
+            chunks = parent_chunks(iterator, esc, self._foreground_scheduler)
+            try:
+                async for chunk in chunks:
+                    yield chunk
+            finally:
+                await chunks.aclose()
+        else:
+            for chunk in iter_stream_with_esc(iterator, esc):
+                yield chunk
+
     async def _run_one_iteration(self) -> bool:
         """单层迭代：问模型一次 → 处理它的回答（2026-11-06 第 8 轮从递归体拆出）
 
@@ -945,7 +967,8 @@ class Conversation:
                 #   这里每 50ms 醒一次先看 Esc 再看队列。
                 #   改前是 `for chunk in iterator` + 循环体内检查 Esc——模型思考时
                 #   （首字节还没到）循环体一次都不执行，那 11 秒里按 Esc 完全没反应。
-                for chunk in iter_stream_with_esc(iterator, esc):  # 一段一段收
+                chunks = self._live_chunks(iterator, esc)
+                async for chunk in chunks:
                     # 【第 28 轮】先处理"思考心跳"。
                     #   推理模型在开口前可能想几分钟，这期间 content 一直是空的。
                     #   原来这类 chunk 在 api_client 里被静默丢掉，界面完全不知道
@@ -987,6 +1010,7 @@ class Conversation:
             finally:
                 if esc is not None:
                     esc.stop()  # 收掉监听线程
+                await chunks.aclose()
             if not interrupted and response_message is None:
                 raise StreamReadError("响应流提前结束，缺少最终消息")
             done = not interrupted and response_message.completion_status in ("stop", "tool_calls")
@@ -1026,9 +1050,11 @@ class Conversation:
 
             self._ui_manager.print_info("接口拒绝流式参数，改用普通请求一次。")
             try:
-                response_message, token_usage = await asyncio.to_thread(
-                    self._api_client.get_completion, request, fallback=True
-                )
+                operation = partial(self._api_client.get_completion, request, fallback=True)
+                if self._background_active():
+                    response_message, token_usage = await self._foreground_scheduler.parent_request(operation)
+                else:
+                    response_message, token_usage = await asyncio.to_thread(operation)
                 if response_message.content:
                     self._ui_manager.print_assistant_message(response_message.content)
             except Exception as fallback_error:
@@ -1249,6 +1275,14 @@ class Conversation:
 
         return clip_transcript(transcript, max_chars)
 
+    def _cancel_background(self):
+        from core.background import cancel_all
+
+        cancel_all(self.context)
+        scheduler = getattr(self, "_foreground_scheduler", None)
+        if scheduler is not None:
+            scheduler.retire_session(self.context.scheduler_key)
+
     async def shutdown(self):
         """程序退出前收尾（2026-11-06 第 2 轮新增）
 
@@ -1258,6 +1292,10 @@ class Conversation:
         # 【第 32 轮】SessionEnd 放在关 MCP 之前：清理脚本可能还要用外部工具，
         #   先拆连接再跑 hook，脚本看到的就是一个半拆掉的环境。
         #   _run_session_end_hooks 内部自己兜异常，这里不必再包 try。
+        self._cancel_background()
+        scheduler = getattr(self, "_foreground_scheduler", None)
+        if scheduler is not None:
+            await scheduler.drain()
         await self._run_session_end_hooks()
         await self._tool_manager.shutdown()
 
@@ -1513,6 +1551,20 @@ class Conversation:
             return args
         name = tool_call.function.name
         ui = foreground[-1] if foreground is not None else self._ui_manager
+        if name == "task" and "background" in args:
+            from core.background import start
+
+            options = dict(args)
+            background = options.pop("background")
+            if background is True:
+                return start(self, tool_call, options)
+            if background is not False:
+                return ToolFailure("background 必须为布尔值。")
+            args = options
+        if self.context.background_guard:
+            self.context.background_guard()
+            if name in ("file_glob", "file_grep"):
+                self.context.background_observer.search = True
         if self.context.job is not None:
             if not self._is_tool_allowed(name):
                 return ToolResult(f"只读子任务禁止使用 {name}", "denied")
@@ -1551,6 +1603,8 @@ class Conversation:
 
         requested = args.pop("need_user_approve", None)
         require_confirmation = decision.need_approval or (self.context.job is not None and requested)
+        if self.context.background_guard and require_confirmation:
+            return ToolResult("后台读取需要人工确认，请改为前台发起。", "denied")
         ui.show_preparing_tool(name, args)
         if decision.is_high_risk and decision.need_approval:
             ui.print_warning(f"高危操作（{decision.reason}）：回车将默认拒绝，确认执行请输入 y。")
@@ -1579,6 +1633,8 @@ class Conversation:
 
         if self.context.job is not None:
             current = self._tool_manager.resolve_tool(name)
+            if self.context.background_guard:
+                self.context.background_guard()
             if current is not entry or not trusted_reader(current) or has_hooks(self, name):
                 return ToolResult("只读工具已变更，已取消调用。", "denied")
             fresh = classify(entry.name, args, self.mode, entry.readonly_hint, is_mcp=entry.is_mcp)

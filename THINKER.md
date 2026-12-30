@@ -38,7 +38,7 @@ docs/优化记录/    每轮改动的详细记录
 thinker
 
 # 验证：全部离线（不联网、不消耗模型额度）
-#   46 个 Python 脚本一条命令跑完，末尾给"通过 / 假绿 / 失败"汇总和失败清单；
+#   47 个 Python 脚本一条命令跑完，末尾给"通过 / 假绿 / 失败"汇总和失败清单；
 #   --list 只看会跑哪些，-k 关键字 只跑匹配的。单项调试仍可直接 python test/xxx.py。
 python test/run_all.py
 python -m compileall -q src
@@ -137,7 +137,7 @@ argument-hint: [文件路径]
 - **注释用中文，解释"为什么"而不是"是什么"**。这是项目最重要的风格，每个非平凡的决定都要写清背景和踩过的坑。
 - 每个文件顶部有一段 `# =====` 包围的说明，讲这个文件在整体里负责什么。
 - 改动涉及行为时，注释里标注轮次，例如 `【2026-11-07 第 11 轮】`，方便对照 `docs/优化记录/`。
-- 自动化测试分两块：`test/` 下 46 个离线 Python 脚本（一条命令 `python test/run_all.py` 跑完并汇总，失败返回非 0），以及 `demo/plane/test/game.test.js`（Node 逻辑，要 `node`）。它们**都不联网、不消耗模型额度**——这是硬要求，因为跑一次回归就烧一次钱的话，没人会跑。**需要真调模型**的验证脚本不要提交进仓库，放到 `D:/workbuddy/` 下的临时目录里自测。
+- 自动化测试分两块：`test/` 下 47 个离线 Python 脚本（一条命令 `python test/run_all.py` 跑完并汇总，失败返回非 0），以及 `demo/plane/test/game.test.js`（Node 逻辑，要 `node`）。它们**都不联网、不消耗模型额度**——这是硬要求，因为跑一次回归就烧一次钱的话，没人会跑。**需要真调模型**的验证脚本不要提交进仓库，放到 `D:/workbuddy/` 下的临时目录里自测。
 - **MCP 配置的路径只有一个真源**：`tools/mcp_config.resolve_config_path()`。运行时（`MCPClient`）和命令行（`thinker mcp`）都调它。不要在别处再拼 `~/.thinker/mcp.json`，否则会出现"命令写进 A、程序读 B"。
 - **改配置用"严格读"，运行时用"容错读"，两者不要合并**：`mcp_config.load_config_dict()` 读不懂就抛错（保证不会把用户文件写坏）；`server_config.MCPConfig` 坏一条跳一条（保证程序能启动）。目标不同，混在一起两边都会做错。
 - 界面上的符号和颜色只能从 `ui/theme.py` 取，不要在各处硬编码。
@@ -218,6 +218,7 @@ print(f'有效行 {total}，注释 {c+doc}，占比 {(c+doc)/total:.0%}')
 - **`_resolve_path()` 现在只做路径规范化**，不判断权限：反斜杠转正斜杠、相对路径补 `WORKSPACE_ROOT`、`resolve()` 展开 `..` 和软链接。其中 `resolve()` 不能省——`AgentContext.read_files` 是拿路径字符串当键来支撑"先读后写"的，同一个文件用不同写法指过来必须落成同一个字符串，否则原始字节校验会漏判。第 38 轮起，读取记录同时保存编码和是否完整展示。局部编辑不能升级为完整读取，部分读取后的整体覆盖必须由用户额外确认。
 - **长工具输出的外置目录是 `~/.thinker/tool-results/<会话id>/<工具调用id>.txt`**（第 37 轮）。超 `MAX_TOOL_OUTPUT_CHARS` 才落盘，写盘失败会告警并退回纯截断，不能因为外置失败让 tool 消息写不进历史（会拆坏配对）。
 - **第 47 轮命令日志**。`cmd_runner` 的预览有界，滚动窗口覆盖中段前先保留原始字节。`CommandLog` 分别管理 stdout 与 stderr，单流 16 MiB，会话已发布日志 64 MiB。`ToolResult.with_note` 保留流引用，`Conversation._command_preview` 将引用放在预览前面。归档保留日志，`/clean` 删除旧会话时按会话目录和日志命名规则清理。修改历史折叠或大文件分页时运行 `python test/test_command_logs.py`。
+- **第 48 轮后台只读任务**。`core/background.py` 的 `start` 只登记任务并返回 ID。`task_result` 和 `/tasks show` 共用 `lookup`，任务结束不能主动改主历史。沿用 `shared_scheduler`、`eligible` 和 `run_child`，后台需要确认的工具立即拒绝。会话切换时清理旧登记和累计预算，关闭进程时等待调度器收尾。运行 `python test/test_background_tasks.py` 复查流式调度、单项取消、预算、文件过期、切换与退出。
 - **工作区外的路径在回执里显示为绝对路径**（`_relative()` 的 `except ValueError` 分支）。这不是 bug：模型拿到完整路径，正好可以直接喂给下一次 `file_read`。
 - **工具说明书里的每一句话都是"授权"**。`cmd_runner` 的说明书原来写着「可用 file_glob，或用 `dir` 查看」，模型记住的是更熟的 `dir`——于是连发 6 条 `dir /s` 去找文件，其中一条全盘递归超时（第 15.3 轮）。同一件事永远只在一份说明书里给一条路，别写"二选一"；模型会挑它最熟的，不是最好的。同理，说明书里残留的"工作区"字样会让它以为还有范围限制。
 - **事前约束无效时，把引导放进工具结果里**。提示词和工具说明书是"事前"的，模型可能根本没读进去（第 15.3 轮实测：加载着新提示词照样用 shell）；而工具结果是它每轮必读的。`CmdRunner.act` 命中查找类命令时在结果末尾追加一行建议，就是这个思路。注意判据要收窄，否则提示变噪音、然后被忽略。

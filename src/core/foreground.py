@@ -38,12 +38,14 @@ def has_hooks(parent, name):
     return bool(hooks and any(hooks.specs_for(event, name) for event in ("PreToolUse", "PostToolUse")))
 
 
-def eligible(parent, call, args):
-    if (parent.is_subagent or call.function.name != "task" or not isinstance(args, dict)
+def eligible(parent, call, args, *, background=False, recheck=False):
+    # 串行 task 可能暂时借用主 Conversation 的子页面。既有后台任务按其所属会话重验；
+    # 新提交仍要求提交者为主 agent，嵌套任务不能获得后台入口。
+    if ((parent.is_subagent and not recheck) or call.function.name != "task" or not isinstance(args, dict)
             or set(args) - {"need_user_approve"} != _FIELDS or args.get("need_user_approve")
             or not all(isinstance(args[k], str) and args[k].strip() for k in _FIELDS)
             or not isinstance(getattr(call, "id", None), str) or not call.id.strip()
-            or _DEPENDENCY.search(args["description"] + " " + args["prompt"])):
+            or (not background and _DEPENDENCY.search(args["description"] + " " + args["prompt"]))):
         return None
     spec = _AGENTS.get(args["subagent_type"])
     if not spec or not spec.tools or not set(spec.tools).issubset(_READERS):
@@ -173,6 +175,14 @@ class ChildEvents:
         return await answer
 
 
+def shared_scheduler(parent):
+    scheduler = getattr(parent, "_foreground_scheduler", None)
+    if scheduler is None:
+        limit = 1 if os.getenv("THINKER_TASK_CONCURRENCY", "").strip() == "1" else 2
+        scheduler = parent._foreground_scheduler = TaskScheduler(concurrency=limit)
+    return scheduler
+
+
 class ForegroundBatch:
     def __init__(self, parent):
         self.parent = parent
@@ -180,15 +190,9 @@ class ForegroundBatch:
         self.handles = []
         self.interrupted = False
         self.esc = getattr(parent, "_esc", None)
-        session = getattr(parent, "_session", None)
-        self.session = getattr(session, "id", None)
-        if not self.session:
-            self.session = f"memory-{id(parent.context):x}"
+        self.session = parent.context.scheduler_key
         self.group = uuid4().hex
-        self.scheduler = getattr(parent, "_foreground_scheduler", None)
-        if self.scheduler is None:
-            limit = 1 if os.getenv("THINKER_TASK_CONCURRENCY", "").strip() == "1" else 2
-            self.scheduler = parent._foreground_scheduler = TaskScheduler(concurrency=limit)
+        self.scheduler = shared_scheduler(parent)
 
     def _listen(self):
         if self.esc is not None:
@@ -293,6 +297,7 @@ async def run_child(parent, spec, prompt, handle, events):
     child.context.agent = spec
     child.context.model = spec.model or parent._api_client.model
     child.context.job = handle
+    child.context.background_guard = getattr(events, "guard", None)
     child._parent = parent
     child._session = None
     child._output_namespace = handle.record.task_id
@@ -306,6 +311,8 @@ async def run_child(parent, spec, prompt, handle, events):
     child.add_message({"role": "system", "content": [{"type": "text", "text": build_system_prompt(spec)}]})
     child.add_message({"role": "user", "content": [{"type": "text", "text": prompt}]})
     while True:
+        if child.context.background_guard:
+            child.context.background_guard()
         tools = []
         for name in spec.tools:
             reader = child._tool_manager.resolve_tool(name)
@@ -313,6 +320,8 @@ async def run_child(parent, spec, prompt, handle, events):
                 return ToolFailure("只读工具来源或 Hook 配置已变更，任务停止。")
             tools.append(reader.json_schema())
         messages = await child._prepare_messages(tools)
+        if child.context.background_guard:
+            child.context.background_guard()
         request = {"model": child.context.model, "messages": messages, "tools": tools}
         control = StreamControl()
         child.context.stream_control = control
