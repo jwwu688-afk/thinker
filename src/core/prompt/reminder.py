@@ -13,22 +13,20 @@
 # 【2026-11-06 第 3 轮】整段提醒文字已改成中文。
 # =============================================================================
 
-from tools.todo_write import TodoWrite  # 导入待办工具，为了拿到它当前的状态
-from tools.tool_manager import ToolManager  # 导入工具管理器，为了按名字找到那个待办工具
+from core.agent_context import current_context
+from tools.todo_write import todo_status
 from core.modes import mode_reminder  # 【第 33 轮】当前工作模式那一段
 
 
 def get_reminder(mode: str = None) -> str:
-    # 定义函数，返回一段提醒文字
-    tool_manager = ToolManager()  # 拿到工具管理器（单例，就是对话在用的那个）
-    todo_status = tool_manager.get_tool_status(TodoWrite.get_tool_name())  # 查询待办工具现在装了些什么
-    # 上面这行的效果：如果清单是空的，会返回"当前没有任何待办事项"；
-    # 如果有内容，会返回格式化好的 JSON 文字
+    if current_context().is_subagent:
+        # 子任务不能调用 todo_write，也不应看到主会话的计划。
+        return mode_reminder(mode) if mode else ""
 
     reminder = f"""
 <reminder>
 ## 当前待办状态
-{todo_status}
+{todo_status()}
 记得经常用 todo_write 工具检查并更新待办清单，保持条理和效率。
 </reminder>
 """.strip()

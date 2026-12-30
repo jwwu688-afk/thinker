@@ -14,6 +14,7 @@
 #   主对话是第 0 页，子 agent 干活时会新开一页，干完就把这一页撕掉。
 # =============================================================================
 
+from contextlib import contextmanager
 from abc import ABC, abstractmethod  # 导入"抽象基类"工具：用来定义"必须实现哪些方法的模板"
 import copy  # copy 库：用来做"深拷贝"，复制一份互不影响的数据
 from dataclasses import dataclass  # dataclass 装饰器：让"只装数据的类"写起来更省事
@@ -741,6 +742,25 @@ class HistoryManager(BaseHistoryManager):
 
         # 投影 = system + 骨架公告 + 近期完整对话。返回的是全新列表，与底层存储解耦。
         return system_messages + [skeleton_notice] + copy.deepcopy(recent)
+
+    @contextmanager
+    def task_page(self, model=None):
+        """串行子任务独占一页，进入中途失败也按原深度还原两份账本。"""
+        pages = len(self.messages_history)
+        usages = len(self.history_token_usage)
+        window = getattr(self, "_model_max_tokens", None)
+        compressed = getattr(self, "_compressed_for_current_usage", False)
+        try:
+            self.start_new_chat()
+            self._compressed_for_current_usage = False
+            if model:
+                self.update_window_for_model(model)
+            yield
+        finally:
+            del self.messages_history[pages:]
+            del self.history_token_usage[usages:]
+            self._model_max_tokens = window
+            self._compressed_for_current_usage = compressed
 
     def start_new_chat(self) -> None:
         self.messages_history.append([])  # 新开一页空纸

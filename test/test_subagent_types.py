@@ -28,6 +28,7 @@ import traceback  # 失败时打印现场
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
 
 from core.api_client import APIClient  # 只测 model 优先级那段（用假 client，不发请求）
+from core.agent_context import AgentContext
 from core.conversation import Conversation  # 执行层白名单
 from tools.subagent.agent_spec import (  # 被测的数据结构
     MAX_DESCRIPTION_CHARS,
@@ -248,12 +249,12 @@ def test_execute_layer_blocks_out_of_scope_tools():
     conv = object.__new__(Conversation)
 
     # 主 agent：栈为空，全部允许
-    conv._agent_stack = []
+    conv._context = AgentContext()
     assert conv._is_tool_allowed("cmd_runner") is True
     assert conv._is_tool_allowed("task") is True
 
     # explore 子 agent：白名单内允许，白名单外拒绝，task 永远拒绝
-    conv._agent_stack = [explore]
+    conv._context = AgentContext.child(explore)
     assert conv._is_tool_allowed("file_read") is True
     assert conv._is_tool_allowed("cmd_runner") is False
     assert conv._is_tool_allowed("task") is False
@@ -262,7 +263,7 @@ def test_execute_layer_blocks_out_of_scope_tools():
     inherit = AgentSpec(
         name="general-purpose", description="兜底", body="兜底", tools=None, model=None
     )
-    conv._agent_stack = [inherit]
+    conv._context = AgentContext.child(inherit)
     assert conv._is_tool_allowed("cmd_runner") is True
     assert conv._is_tool_allowed("task") is False
 

@@ -12,7 +12,7 @@
 #
 # 另外这里还管着"子 agent"（subagent）：主 agent 可以把一个复杂任务
 # 分包给一个临时的小 agent 去做，那个小 agent 的聊天记录会单独放在一边，
-# 做完只把结论带回来。_task_depth 这个计数器就是用来区分"我现在是主 agent 还是子 agent"。
+# 做完只把结论带回来。AgentContext 保存当前任务的身份和工具状态。
 # =============================================================================
 
 """
@@ -24,6 +24,9 @@ import asyncio  # 【2026-11-06 第 2 轮新增】摘要生成要把同步的接
 import os  # 【第 13 轮】取当前目录，写进会话文件的 header
 import sys  # 【第 37 轮】外置工具输出失败时把告警打到 stderr
 import traceback  # traceback 库：程序出错时，用它把"出错的完整现场"打印出来，方便排查
+from contextlib import contextmanager
+from core.agent_context import AgentContext, current_context, new_session_context
+from tools.todo_write import restored_todos
 from core.api_client import APIClient, ThinkingChunk, ToolCallChunk  # 导入 API 客户端：真正发请求给大模型的家伙；后两个是"模型还在动"的心跳
 from core.commands import REGISTRY, handle_command, is_command  # 【第 14 轮】斜杠命令：在消息进历史之前截下来；【第 16 轮】REGISTRY 供 Tab 补全
 from core.hooks import HookRunner  # 【第 32 轮】生命周期 hook（SessionStart / PreToolUse / PostToolUse / SessionEnd）
@@ -278,12 +281,6 @@ class Conversation:
     _ui_manager = None  # 类属性：界面管理器
     _history_manager = None  # 类属性：历史管理器
     _prompt_manager = None  # 类属性：提示词管理器
-    _task_depth = 0  # 计数器：0 表示"我是主 agent"，大于 0 表示"我正在被某个子任务调用"
-    # 【2026-11-09 第 18 轮】当前正在跑的子 agent 定义栈（AgentSpec）。
-    #   为什么需要"栈"而不是一个字段：子 agent 不能再派活（两道闸），所以理论上只有一层；
-    #   但万一将来放开嵌套，或者某次异常没清干净，用栈能让"当前是谁"始终有据可查，
-    #   比一个会被覆盖的字段好排查。主 agent 时栈为空。
-    _agent_stack = []
 
     def __new__(cls):
         """Singleton pattern implementation.（单例模式：保证全程序只有一个 Conversation）"""
@@ -323,10 +320,7 @@ class Conversation:
             self._prompt_manager = PromptManager()  # 建提示词管理器
             # 【2026-11-07 第 13 轮】会话落盘 + Esc 打断
             self._session = None  # 当前会话的存储句柄，start_conversation 时才创建
-            # 【第 18 轮】每个实例自己持一份栈。虽然 Conversation 是单例、类属性也能用，
-            #   但测试会通过 __new__ 造裸对象（不经 __init__），类属性容易串味道；
-            #   current_agent 里用 getattr 兜底，两条路都不会炸。
-            self._agent_stack = []
+            self._context = new_session_context()
             # 【2026-11-10 第 21 轮】"待发消息"槽位。斜杠命令 /技能名 在这里放一段
             #   已经渲染好的技能正文，_read_user_input 会把它当成用户这一句返回，
             #   于是它走正常的 add_message → 发模型流程。普通命令永远是 None。
@@ -362,31 +356,18 @@ class Conversation:
         return self._history_manager.get_current_messages()  # 转手问历史管理器要
 
     @property
-    def is_subagent(self) -> bool:
-        """True while running inside a delegated task (_task_depth > 0).
+    def context(self) -> AgentContext:
+        if not hasattr(self, "_context"):
+            self._context = current_context()
+        return self._context
 
-        翻译：只要 _task_depth 大于 0，说明我正跑在别人派给我的子任务里。
-        用途有两个：
-          1. 决定"我还能不能再把活派给别人"（只有主 agent 能派）
-          2. 决定"活干完了是停下来交差，还是继续问用户要输入"
-        """
-        return self._task_depth > 0  # 深度大于 0 就是子 agent
+    @property
+    def is_subagent(self) -> bool:
+        return self.context.is_subagent
 
     @property
     def current_agent(self):
-        """当前正在跑的子 agent 定义（AgentSpec）；主 agent 时返回 None（第 18 轮新增）
-
-        三个地方要用它：
-          1. `_get_available_tools()` —— 按它的 tools 白名单决定发哪些工具；
-          2. `_execute_tool()` —— 硬调越权工具时拦住；
-          3. `_run_one_iteration()` —— 按它的 model 覆盖本轮模型。
-
-        用 getattr 兜底的理由和 add_message 里一样：单例的 __init__ 只跑一次，
-        测试/裸对象可能先 __new__ 出来，属性还没赋值。返回 None 表示"当主 agent 处理"，
-        这是安全方向（主 agent 本来就有全部权限）。
-        """
-        stack = getattr(self, "_agent_stack", None)
-        return stack[-1] if stack else None
+        return self.context.agent
 
     def add_message(self, message):
         """Add message through history manager.（往当前对话里追加一条消息）
@@ -474,11 +455,16 @@ class Conversation:
           恢复时把从文件读出来的消息再写回同一个文件，等于每条都存两遍，
           文件会越滚越大。直接替换列表就绕过了这条路径。
         """
+        if self.is_subagent:
+            raise RuntimeError("子任务不能切换主会话。")
         store, restored = SessionStore.open_for_resume(path)
+        todos = restored_todos(restored)
         messages = [self.build_system_message()] + restored
         estimated = self._history_manager.seed_usage_from_messages(messages)
         self._history_manager.messages_history[-1] = messages
         self._session = store
+        self._context = new_session_context(todos)
+        self._pending_input = None
         return len(restored), estimated
 
     def reset_conversation(self):
@@ -503,6 +489,8 @@ class Conversation:
           /cost 和状态行会继续显示那个数字，用户会以为没清干净。
           这里用和恢复会话同一个估算函数，保证两处口径一致。
         """
+        if self.is_subagent:
+            raise RuntimeError("子任务不能清空主会话。")
         old_path = getattr(getattr(self, "_session", None), "path", None)
 
         # 【第 21.7 轮】不再立刻建新文件，和启动时一样懒创建：
@@ -511,6 +499,8 @@ class Conversation:
         #   懒创建分支，把 system + 那条消息一起写进新文件。
         self._session = None
 
+        self._context = new_session_context()
+        self._pending_input = None
         self._history_manager.messages_history[-1] = []  # 清空当前这一页
         self.add_message(self.build_system_message())  # 重新放回系统提示词（只进内存）
         self._history_manager.seed_usage_from_messages(self.messages)  # 重算占用
@@ -532,7 +522,7 @@ class Conversation:
           模型会收到一条空消息，还要为它付一次输入费用——而这条命令
           问的偏偏是"我花了多少钱"。
 
-        子 agent 不走这里：它们不读用户输入（`_task_depth > 0` 时主循环直接返回）。
+        子 agent 不走这里：它们不读用户输入（子任务结束时主循环直接返回）。
         这里保留一个兜底判断，是为了将来万一有别的地方调用。
 
         【第 21 轮】多了一个 pending 分支：技能的斜杠命令（/pdf a.pdf）在 handler 里
@@ -550,7 +540,7 @@ class Conversation:
             # 【第 16 轮】把补全源传进去：用户敲 "/" 之后按 Tab，就能把命令名补全。
             #   传 None 的调用点（授权提问、选会话编号）不受影响，仍然走老路。
             text = await self._ui_manager.get_user_input(completer=self._complete_command)
-            if not is_command(text) or self._task_depth > 0:
+            if not is_command(text) or self.is_subagent:
                 return text
             await handle_command(text, self)  # 处理完继续循环，等用户真正想说的话
 
@@ -875,8 +865,7 @@ class Conversation:
             #   为什么 system 也不写：它每轮都由 build_system_message 重新生成
             #   （日期/目录会变），落盘的意义只在"文件格式上有这一行"，
             #   那件事由懒创建时的 messages=self.messages 一次性补齐。
-            self._session = None
-            self.add_message(self.build_system_message())  # 把系统提示词放进消息列表（永远排在最前面）
+            self.reset_conversation()  # 把系统提示词放进消息列表（永远排在最前面）
 
         # 【第 14 轮】走 _read_user_input：斜杠命令在这里被截下，不进历史、不发模型
         user_input = await self._read_user_input()
@@ -890,86 +879,40 @@ class Conversation:
             self._ui_manager.print_error(f"发生系统错误：{e}")  # 在界面上报个错
             traceback.print_exc()  # 再把完整的错误现场打印出来，方便定位问题
 
-    async def start_task(self, task_system_prompt: str = None, user_input: str = "", agent=None) -> str:
-        """
-        开始一个"子任务"。这是 Task 工具（就是让模型能派活给子 agent）的入口。
-
-        关键点：它会在消息历史里"新开一页"，
-        所以子 agent 看不到主对话的历史，主对话也不会被子 agent 的啰嗦过程污染。
-        干完活以后，只把最后一条回复带回去。
-
-        【第 18 轮】新增 agent 参数（AgentSpec）。
-          为什么不能只传一段 prompt：子 agent 类型化之后，每个类型除了人设，
-          还带着「能用哪些工具」和「用哪个模型」。只传文本的话，这两样带不进来，
-          Conversation 也就没法在清单层和执行层按类型收窄。
-          兼容：agent 为 None 时仍用 task_system_prompt（脚本/测试的老路还能走）。
-        """
-        # 【第 18 轮】深度和栈必须同进同出，所以入栈紧跟在深度 +1 之后，
-        #   出栈统一放在下面的 finally 里（异常、失败返回、正常交差三条路都会走到）。
-        self._task_depth += 1  # 深度 +1：从现在起，我就是个子 agent 了
-        self._agent_stack.append(agent)  # 记下"这一层是谁在干活"
-
-        self._history_manager.start_new_chat()  # 新开一页消息记录（相当于翻到新的一页纸）
-        system_prompt_text = task_system_prompt
-        if agent is not None:
-            # 局部 import：agent_spec 会去 import core.prompt.environment，
-            # 放在模块顶部会让"对话总管 → 子 agent 模块 → 提示词"这条链提前成形，
-            # 以后 environment 里想 import conversation 就会成环。
-            from tools.subagent.agent_spec import build_system_prompt
-
-            system_prompt_text = build_system_prompt(agent)
-
-        system_message = {
-            "role": "system",  # 子 agent 也有自己的人设
-            "content": [
-                {"type": "text", "text": system_prompt_text}  # 子 agent 专用的系统提示词
-            ]
-        }
-        self.add_message(system_message)  # 注意：因为刚翻到新一页，所以这条会加在新页面上
-
-        user_message = {
-            "role": "user",  # 把"要干的活"当作一条用户消息交给子 agent
-            "content": [
-                {"type": "text", "text": user_input}
-            ]
-        }
-        self.add_message(user_message)  # 同样加在新页面上
-
-        try:  # 开始试
-            await self._recursive_message_handling()  # 子 agent 也走同一套主循环
-        except asyncio.CancelledError:
-            # 回到主会话后再写 task 的取消回执。
-            self._discard_current_chat()
-            raise
-        except Exception as e:  # 如果子任务出错了
-            self._ui_manager.print_error(f"执行子任务时发生系统错误：{e}")  # 报错
-            traceback.print_exc()  # 打印现场
-            self._discard_current_chat()  # 【2026-11-06 优化】把出错的那一页消息丢掉
-            # 【2026-11-06 优化】原来是 sys.exit(1)，直接把整个程序干掉：
-            #   子 agent 只要有一个工具抛异常，你的 CLI 就退出、主对话上下文全丢。
-            #   现在改成"把错误当成子任务的结果交回去"，主 agent 可以自己决定换个做法。
-            return ToolFailure(f"子任务执行失败：{e}")  # 返回失败说明，让主 agent 看到并自行补救
+    @contextmanager
+    def _task_scope(self, agent):
+        """串行切换工具状态、模型、权限和历史页。共享 API 客户端的累计费用。"""
+        parent = self.context
+        child = AgentContext.child(agent)
+        self._context = child
+        try:
+            with child.activate(), self._history_manager.task_page(child.model):
+                yield child
         finally:
-            # 【第 18 轮】深度的还原从"两条路各减一次"改成 finally 只减一次。
-            #   改前正常路径减一次、异常路径减一次，看着对称，但以后加第三条 return
-            #   就一定会漏；而漏掉的后果是"之后所有对话都以为自己在子 agent 里"，
-            #   表现为主 agent 突然拿不到 task 工具、不再问用户输入——极难归因。
-            self._agent_stack.pop()  # 出栈，和上面的 append 严格配对
-            self._task_depth -= 1  # 深度还原
-        return self._history_manager.finish_chat_get_response()  # 收起这一页，把最后一条回复返回给主 agent
+            self._context = parent
 
-    def _discard_current_chat(self):
-        """丢掉当前这一页消息，并且保证历史栈不会错位（2026-11-06 新增）
-
-        背景：start_task 会"翻到新的一页"写子 agent 的对话，
-        正常结束时会用 finish_chat_get_response() 把这一页收掉。
-        但如果中途出错提前返回，这一页就留在栈上了——
-        下次再开子任务时，"当前页"会指错位置，整个对话就乱套了。
-        """
-        if len(self._history_manager.messages_history) >= 2:  # 至少有两页，说明确实有一页待收
-            self._history_manager.messages_history.pop()  # 把这一页撕掉
-            if self._history_manager.history_token_usage:  # 用量记录也跟着删一条，保持两边对齐
-                self._history_manager.history_token_usage.pop()
+    async def start_task(self, task_system_prompt: str = None, user_input: str = "", agent=None) -> str:
+        """子任务只交回最终回复，取消、失败和初始化异常都由同一作用域收尾。"""
+        if self.is_subagent:
+            return ToolFailure("子任务不能再次派发任务。")
+        try:
+            with self._task_scope(agent) as child:
+                if agent is not None:
+                    from tools.subagent.agent_spec import build_system_prompt
+                    task_system_prompt = build_system_prompt(agent)
+                self.add_message({"role": "system", "content": [{"type": "text", "text": task_system_prompt}]})
+                self.add_message({"role": "user", "content": [{"type": "text", "text": user_input}]})
+                await self._recursive_message_handling()
+                if child.interrupted:
+                    return ToolResult("用户已中断子任务（Esc）。", "cancelled")
+                messages = self._history_manager.messages_history[-1]
+                if not messages or messages[-1].get("role") != "assistant":
+                    return ToolFailure("子任务未返回助手回复。")
+                return message_text(messages[-1])
+        except Exception as e:
+            self._ui_manager.print_error(f"执行子任务时发生系统错误：{e}")
+            traceback.print_exc()
+            return ToolFailure(f"子任务执行失败：{e}")
 
     async def _recursive_message_handling(self):
         """主循环驱动器（2026-11-06 第 8 轮重写）
@@ -1023,9 +966,8 @@ class Conversation:
         #   还得改回来，一旦中途异常就永久改了主 agent 的模型。
         #   走 request 字段是"只对这一轮生效"，天然没有还原问题。
         #   APIClient 那边已改成"request 里有就用 request 的"（见 get_completion_stream）。
-        agent = self.current_agent
-        if agent is not None and agent.model:
-            request["model"] = agent.model
+        if self.context.model:
+            request["model"] = self.context.model
 
         # Start assistant response
         # 【第 4 轮】圆点不再单独打印：它现在画在流式区域内部，
@@ -1135,9 +1077,10 @@ class Conversation:
                         "role": "assistant",
                         "content": [{"type": "text", "text": f"{text}\n\n[用户中断]"}],
                     })
-                self._ui_manager.print_info("已中断（Esc）。直接说你想怎么改。")
                 if self.is_subagent:
-                    return False  # 子 agent 被打断：这一页该收尾了
+                    self.context.interrupted = True
+                    return False
+                self._ui_manager.print_info("已中断（Esc）。直接说你想怎么改。")
                 # 主 agent：等用户下一句话。这里手动走一遍"等输入"的流程，
                 # 而不是 return True 让外层再转一圈——那样会立刻又去请求模型，
                 # 用户根本没机会改口。
@@ -1228,7 +1171,7 @@ class Conversation:
             # 情况 B：模型没要用工具，说明这一轮它说完了
             self._print_context_window_and_total_cost()  # 打印用量
             # No tool calls, wait for user input
-            if self._task_depth > 0:  # 如果我是子 agent
+            if self.is_subagent:  # 如果我是子 agent
                 return False  # 【第 8 轮】活干完了，让外层 while 停下，把结论交给主 agent——不要再去问用户要输入
             user_input = await self._read_user_input()  # 主 agent 就等用户说下一句（【第 14 轮】命令已在此截下）
             # 【第 33 轮】走 _user_message：把"模式已切换"的提示拼成第二个内容块
@@ -1481,26 +1424,8 @@ class Conversation:
         """
         Tool schemas to send with this request.（这次请求要带上的工具清单）
 
-        主 agent（深度 0）能看到全部工具；
-        子 agent（深度 > 0）看到的清单里没有 task，所以它根本不会想到要去派活。
-        这叫"从源头掐断"：连选项都不给它，比事后拦它更可靠。
-
-        【第 18 轮】再加一道「类型白名单」：
-          每个子 agent 定义里可以写 tools（比如 explore 只有 file_glob/file_grep/file_read），
-          这里把 allow 传给工具管理器，模型连"越权工具长什么样"都看不到。
-          和 exclude 的分工：exclude 是"任何子 agent 都不给 task"，
-          allow 是"这个类型只给这几个"。两者都生效，不用在调用处手工求差集。
-
-        为什么是 async？因为要等 MCP 工具注册完（连外部服务器要时间）。
-
-        【第 21 轮】子 agent 的排除名单从 {"task"} 变成 {"task", "skill"}。
-          两个理由，都不是"顺手省点 token"：
-            1. 子 agent 的提示词是刻意精简的（agent_spec.build_system_prompt 只给三行环境）。
-               技能正文动辄两三千字，可能比它手上的任务本身还长，而它只需要"找东西/看代码"；
-            2. 技能正文是写给**主 agent** 的，里面很可能写着"用 todo_write 记一下进度"
-               "拿不准就派个子 agent"。子 agent 拿到这些指令会去撞 todo_write——
-               而那个工具的状态存在单例实例上，一撞就覆盖主 agent 的待办清单。
-          这是两道闸里的第一道（清单层），第二道在 _is_tool_allowed。
+        主会话使用全部工具。子任务隐藏 task、skill 和 todo_write，再按
+        AgentSpec.tools 缩小允许范围。执行时由 _is_tool_allowed 独立复核。
 
         【第 33 轮】曾在这里按模式剪过清单（plan 下只发只读工具）。
         【第 33.5 轮撤掉那一层】改成 Claude Code 的方向：**工具照常下发，
@@ -1512,18 +1437,7 @@ class Conversation:
           安全边界没变松：classify() 的 plan 分支仍然会 deny 写工具与写命令，
           只是"看不到"变成了"看得见、动不了"，模型知道该往哪个方向写方案。
         """
-        # 【2026-11-17 补】排除名单加上 todo_write。
-        #   原来只排了 {"task", "skill"}，而上面第 1474-1476 行的注释已经写明风险：
-        #   "子 agent 拿到技能里的指令会去撞 todo_write，而那个工具的状态存在单例实例上，
-        #    一撞就覆盖主 agent 的待办清单"。也就是说作者当时认出了这个坑，
-        #    却只堵了"技能教它去撞"这条来路，没堵工具本身。
-        #   实测来路不止技能：主 agent 派活时完全可以把 todo_write 写进任务描述
-        #   （"先列个清单再干"是它自己的习惯），子 agent 照做就整体替换 self.todos。
-        #   后果：主 agent 下一轮读到的 todo 提醒（_run_one_iteration 末尾注入）
-        #   变成了子任务的清单，它会照着别人的计划往下做；屏幕上的清单同样被换掉，
-        #   而且没有任何提示说明这件事发生过。
-        #   子 agent 的生命周期本来就短（干完就交差），不需要跨轮提醒的清单；
-        #   真要给它进度能力，得把 todos 按历史页分开存，那是另一件事。
+        # 子任务不管理主会话待办，也不递归派发任务或调用主会话技能。
         exclude = _MAIN_AGENT_ONLY if self.is_subagent else None
         agent = self.current_agent
         allow = None
@@ -1549,6 +1463,10 @@ class Conversation:
         return classify(tool_name, args).need_approval
 
     async def _handle_tool_calls(self, tool_calls):
+        with self.context.activate():
+            return await self._dispatch_tool_calls(tool_calls)
+
+    async def _dispatch_tool_calls(self, tool_calls):
         """按连续的安全批次调度。单项和合批共享执行函数，只有这里按原序写回执。"""
         parsed = [ToolManager.parse_arguments(getattr(call.function, "arguments", None)) for call in tool_calls]
         results = []
@@ -1621,7 +1539,7 @@ class Conversation:
     def _is_tool_allowed(self, tool_name: str) -> bool:
         """即使模型绕过了工具清单，执行时也要独立检查子任务权限。"""
         agent = self.current_agent
-        if agent is None and not getattr(self, "_task_depth", 0):
+        if not self.is_subagent:
             return True
         if tool_name in _MAIN_AGENT_ONLY:
             return False
@@ -1837,8 +1755,8 @@ class Conversation:
 #    但最后一条每轮都在变，所以实际上很难命中缓存。
 #    真正有效的位置是 system 提示词和 tools 清单（它们每轮都一样）。
 #
-# 3. 整个类是单例，子 agent 复用的是同一个对象，靠 _task_depth 和
-#    "消息历史翻页"来隔离。这样一次只能跑一个子 agent，没法并行。
+# 3. 整个类是单例，子 agent 复用的是同一个对象，靠 AgentContext 和
+#    临时历史页来隔离。当前只支持串行派发。
 #
 # 4. 【第 8 轮已部分处理】权限判断主要还是"模型说什么就是什么"，
 #    本轮只加了"只读工具免确认"的过渡规则（见 _needs_user_approval）。

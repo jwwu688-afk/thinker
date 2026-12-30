@@ -63,6 +63,7 @@ from dataclasses import dataclass
 from pathlib import Path  # 路径对象，处理绝对路径 / 相对路径比字符串方便
 
 from core.limits import MAX_TOOL_OUTPUT_CHARS
+from core.agent_context import current_context
 from tools.tool_result import ToolFailure
 from tools.base_tool import BaseTool  # 导入父类：所有工具都得有 act / json_schema / get_status
 
@@ -103,13 +104,10 @@ class _ReadRecord:
     complete: bool
 
 
-_read_files: dict[str, _ReadRecord] = {}
-
-
 def partial_read_for(path):
     """只有实际读过、但未完整展示的版本需要额外确认。"""
     resolved, error = _resolve_path(path)
-    record = None if error else _read_files.get(str(resolved))
+    record = None if error else current_context().read_files.get(str(resolved))
     return record if record and not record.complete else None
 
 
@@ -232,7 +230,7 @@ def _write_text(path: Path, text: str, expected: _ReadRecord = None, *, edit=Fal
             tmp.unlink(missing_ok=True)
     # 只有整体写入才能确定新文件的全部内容。局部修改沿用原读取范围。
     complete = expected.complete if edit and expected else True
-    _read_files[str(path)] = _ReadRecord(_digest(raw), encoding, complete)
+    current_context().read_files[str(path)] = _ReadRecord(_digest(raw), encoding, complete)
 
 
 def _is_binary(raw: bytes) -> bool:
@@ -306,7 +304,19 @@ class FileRead(BaseTool):
           传乱了不会报错、只会静默错位（比如把 limit 当 offset 用），
           所以这里宁可写长一点。
         """
-        return await asyncio.to_thread(self._act, path, offset, limit)
+        # 工作线程只准备结果。取消等待时，不给没交付的读取发放覆盖权限。
+        records = current_context().read_files
+        result = await asyncio.to_thread(self._act, path, offset, limit)
+        if isinstance(result, str):
+            return result
+        key, record, output = result
+        previous = records.get(key)
+        if previous and previous.digest == record.digest and previous.complete:
+            return output
+        records[key] = record
+        if not record.complete:
+            return "仅展示了部分内容，整体覆盖需要额外确认。\n" + output
+        return output
 
     def _act(self, path, offset, limit):
         # path：文件路径（相对工作区或绝对路径都行）
@@ -359,14 +369,7 @@ class FileRead(BaseTool):
         # 即使所有行都已返回，长行截断或回执外置仍会让模型漏看正文。
         complete = (len(chunk) == total and len(output) <= MAX_TOOL_OUTPUT_CHARS
                     and all(len(line) <= MAX_LINE_CHARS for line in chunk))
-        digest = _digest(raw)
-        previous = _read_files.get(str(resolved))
-        if previous and previous.digest == digest and previous.complete:
-            return output
-        _read_files[str(resolved)] = _ReadRecord(digest, encoding, complete)
-        if not complete:
-            return "仅展示了部分内容，整体覆盖需要额外确认。\n" + output
-        return output
+        return str(resolved), _ReadRecord(_digest(raw), encoding, complete), output
 
     def json_schema(self):
         return {
@@ -445,7 +448,7 @@ class FileWrite(BaseTool):
         if not resolved.parent.is_dir():
             return FileSaveFailure(f"父路径不是目录：{resolved.parent}")
 
-        record = _read_files.get(str(resolved))
+        record = current_context().read_files.get(str(resolved))
         if _approved_read is not None and _approved_read is not record:
             return FileSaveFailure("确认期间文件路径或读取版本已改变，已拒绝写入。请重新读取。")
         try:
@@ -539,7 +542,7 @@ class FileEdit(BaseTool):
         if not resolved.exists() or not resolved.is_file():
             return FileSaveFailure(f"文件不存在或不是普通文件：{resolved}。请先用 file_read 确认路径。")
 
-        record = _read_files.get(str(resolved))
+        record = current_context().read_files.get(str(resolved))
         if record is None:
             return FileSaveFailure(f"修改文件之前，必须先用 file_read 读过它。请先读：{_relative(resolved)}。")
         try:

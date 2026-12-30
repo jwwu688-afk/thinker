@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from core.agent_context import AgentContext
 from core.conversation import Conversation
 from core.history.history_manager import HistoryManager
 from core.permissions import classify
@@ -26,8 +27,8 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         self.events = []
         self.messages = []
         conv = object.__new__(Conversation)
-        conv._task_depth = 0
-        conv._agent_stack = []
+
+        conv._context = AgentContext()
         conv._mode = "default"
         conv.add_message = self.messages.append
         conv._ui_manager = Mock()
@@ -44,9 +45,9 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(reminder.stop)
 
     def restrict(self):
-        self.conv._task_depth = 1
-        self.conv._agent_stack = [SimpleNamespace(name="explore", tools=("file_read",),
-                                                   tools_text=lambda: "file_read")]
+
+        self.conv._context = AgentContext.child(SimpleNamespace(name="explore", tools=("file_read",),
+                                                   tools_text=lambda: "file_read"))
 
     async def dispatch(self, *calls):
         self.messages.clear()
@@ -149,7 +150,7 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
             await self.conv.start_task("test", "stop")
         self.assertEqual(history.messages_history, [["original"]])
         self.assertEqual(history.history_token_usage, [1])
-        self.assertEqual(self.conv._agent_stack, [])
+        self.assertIsNone(self.conv.current_agent)
         self.assertFalse(self.conv.is_subagent)
 
     async def test_classify_once_and_serialize_prompts(self):

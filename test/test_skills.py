@@ -50,6 +50,7 @@ os.environ.setdefault("OPENAI_MODEL", "test-model")
 
 import core.commands as commands  # noqa: E402  内置命令表（同名冲突那一轮要用）
 import tools.skill.skill_manager as skill_manager  # noqa: E402  要替换它的两个目录函数
+from core.agent_context import AgentContext
 from core.conversation import Conversation  # noqa: E402  只用来验两道闸，不真的构造
 from tools.skill.skill_manager import SkillManager  # noqa: E402
 from tools.skill.skill_spec import render  # noqa: E402
@@ -773,8 +774,8 @@ class FakeToolManager:
 def test_subagent_gates():
     # 用 object.__new__ 绕过 Conversation 的单例 __new__ 和会连 MCP 的 __init__
     conversation = object.__new__(Conversation)
-    conversation._agent_stack = [AgentSpec(name="explore", description="只读", body="", tools=("file_read",), model=None)]
-    conversation._task_depth = 1
+    conversation._context = AgentContext.child(AgentSpec(name="explore", description="只读", body="", tools=("file_read",), model=None))
+
     conversation._tool_manager = FakeToolManager()
 
     check("执行层：子 agent 拿不到 skill", conversation._is_tool_allowed("skill") is False)
@@ -795,8 +796,8 @@ def test_subagent_gates():
           exclude == {"task", "skill", "todo_write"}, str(exclude))
 
     # 主 agent（深度 0、没有 agent 定义）不该受限制
-    conversation._task_depth = 0
-    conversation._agent_stack = []
+
+    conversation._context = AgentContext()
     asyncio.run(conversation._get_available_tools())
     check("清单层：主 agent 不排除任何工具", conversation._tool_manager.seen[-1][0] is None)
 

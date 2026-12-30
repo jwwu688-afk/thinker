@@ -14,6 +14,7 @@
 # =============================================================================
 
 import json  # json 库：把待办清单转成格式化的文字，方便模型读
+from core.agent_context import current_context
 from tools.tool_result import ToolFailure
 from tools.base_tool import BaseTool  # 导入父类
 from ui.ui_manager import UIManager  # 导入界面管理器，用来把清单漂亮地打印出来
@@ -24,14 +25,14 @@ class TodoWrite(BaseTool):
 
     def __init__(self):
         super().__init__()  # 父类初始化
-        self.todos = []  # 存当前的待办清单，一开始是空的
         self._ui_manager = UIManager()  # 界面管理器
 
     @staticmethod
     def get_tool_name():
         return "todo_write"  # 在模型眼里的名字
 
-    async def act(self, todos=None):
+    @staticmethod
+    def validate(todos):
         # todos 是一个列表，每一项长这样：
         #   {"content": "写一个函数", "status": "pending", "id": "1"}
         if not todos:  # 如果没传清单（空列表或 None）
@@ -57,12 +58,15 @@ class TodoWrite(BaseTool):
                     f"只能是 pending（未开始）、in_progress（进行中）、completed（已完成）之一。收到的内容：{todos}"
                 )
 
-        self.todos = todos  # 校验通过，用新清单整个替换旧的（注意：是整体替换，不是增量修改）
+        return None
 
-        # Display the updated todos using UI manager
-        self._ui_manager.display_todos(todos)  # 在界面上把清单画出来
-
-        return f"待办清单已更新，共 {len(todos)} 项。"  # 告诉模型"更新成功了"
+    async def act(self, todos=None):
+        error = self.validate(todos)
+        if error is not None:
+            return error
+        self._ui_manager.display_todos(todos)
+        current_context().todos = todos
+        return _success_text(todos)
 
     def json_schema(self):
         # 【2026-11-06 第 3 轮】参数说明改成中文（枚举值 pending/in_progress/completed 保持不变，
@@ -111,13 +115,8 @@ class TodoWrite(BaseTool):
 
     def get_status(self):
         # 这个方法会在每次工具执行完后被调用，用来生成"提醒模型看清单"的那段文字
-        if not self.todos:  # 清单是空的
-            return "当前没有任何待办事项，还没有添加过。"
-        return json.dumps({"todos": self.todos}, indent=2, ensure_ascii=False)  # 转成带缩进的 JSON 文字，方便模型读
-        # indent=2 表示每层缩进 2 个空格，纯粹为了好看
-        # ensure_ascii=False 让中文原样输出，而不是变成 \u4e2d 这种转义码
+        return todo_status()
 
-    # adapt from claude code
     def _tool_description(self):
         # 【2026-11-18 压缩】从约 2400 token 压到约 200 token。
         #
@@ -161,3 +160,54 @@ class TodoWrite(BaseTool):
 
 每一项都要具体可执行。每次提交的是**完整清单**：整体替换，不是增量修改。
         """.strip()
+
+
+def _success_text(todos):
+    return f"待办清单已更新，共 {len(todos)} 项。"
+
+
+def todo_status():
+    todos = current_context().todos
+    if not todos:
+        return "当前没有任何待办事项，还没有添加过。"
+    return json.dumps({"todos": todos}, indent=2, ensure_ascii=False)
+
+
+def restored_todos(messages):
+    """只从配对且成功的 todo_write 回执恢复，忽略旧提醒、拒绝和悬空调用。"""
+    latest = []
+    pending = {}
+    for message in messages:
+        if not isinstance(message, dict):
+            pending.clear()
+            continue
+        if message.get("role") == "assistant":
+            pending.clear()
+            calls = message.get("tool_calls")
+            if not isinstance(calls, list):
+                continue
+            for call in calls:
+                if not isinstance(call, dict) or not isinstance(call.get("id"), str) or not call["id"]:
+                    continue
+                fn = call.get("function")
+                if isinstance(fn, dict) and fn.get("name") == "todo_write":
+                    pending[call["id"]] = fn.get("arguments")
+        elif message.get("role") == "tool" and message.get("name") == "todo_write":
+            key = message.get("tool_call_id")
+            if not isinstance(key, str) or key not in pending:
+                continue
+            try:
+                args = json.loads(pending.pop(key))
+            except (ValueError, TypeError, RecursionError):
+                continue
+            todos = args.get("todos") if isinstance(args, dict) else None
+            if TodoWrite.validate(todos) is not None:
+                continue
+            content = message.get("content")
+            if isinstance(content, list) and content and isinstance(content[0], dict):
+                content = content[0].get("text")
+            if isinstance(content, str) and content.startswith(_success_text(todos)):
+                latest = todos
+        elif message.get("role") != "tool":
+            pending.clear()
+    return latest

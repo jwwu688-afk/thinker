@@ -19,7 +19,7 @@
 #   现在：示例删除、类型表动态生成、类型不对时返回可用清单。
 # =============================================================================
 
-from tools.tool_result import ToolFailure
+from tools.tool_result import ToolFailure, ToolResult
 from tools.base_tool import BaseTool  # 导入父类
 from tools.subagent.agent_spec import MAX_DESCRIPTION_CHARS  # 【第 18 轮】说明书里描述的长度上限
 from tools.subagent.subagent_manager import SubagentManager  # 导入"子 agent 人设管理器"
@@ -29,9 +29,7 @@ from ui.ui_manager import UIManager  # 导入界面管理器，用来提示"正�
 class Task(BaseTool):
     def __init__(self):
         super().__init__()  # 父类初始化
-        self.todos = []  # 这个字段其实没用到（复制过来的残留），可以忽略
         self._ui_manager = UIManager()  # 拿界面管理器
-        self._has_initialized_task = False  # 标记"是不是正在跑子任务"
         self._subagent_manager = SubagentManager()  # 拿人设管理器（决定子 agent 的性格设定）
 
     @staticmethod
@@ -82,12 +80,8 @@ class Task(BaseTool):
         # 在界面上提示一下"我把活派给谁了、它有什么权限、活是什么"。
         #   为什么要显示工具和模型：用户能一眼看出"这次派活会不会弹审批"
         #   （只读工具免审批）以及"会不会花大模型的钱"。
-        self._has_initialized_task = True
-        try:
-            response = await conversation.start_task(agent=spec, user_input=prompt)
-        finally:
-            self._has_initialized_task = False
-        if isinstance(response, ToolFailure):
+        response = await conversation.start_task(agent=spec, user_input=prompt)
+        if isinstance(response, ToolResult) and response.status != "success":
             return response
         return f"任务已结束，子 agent 的汇报如下：\n{response}"  # 把结果包一层，交回给主 agent
 

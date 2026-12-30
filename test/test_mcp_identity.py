@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from core.commands import cmd_mcp
+from core.agent_context import AgentContext
 from core.conversation import Conversation
 from core.permissions import classify
 from tools.mcp_client import client
@@ -54,8 +55,8 @@ def conversation(manager, mode="default"):
     conv = object.__new__(Conversation)
     conv._tool_manager = manager
     conv._mode = mode
-    conv._task_depth = 0
-    conv._agent_stack = []
+
+    conv._context = AgentContext()
     conv._ui_manager = Mock()
     conv._ui_manager.wait_for_user_approval = AsyncMock(return_value=(False, "no"))
     conv._pre_tool_hooks = AsyncMock(return_value=None)
@@ -127,8 +128,8 @@ class IdentityTests(unittest.IsolatedAsyncioTestCase):
         conv._mode = "plan"
         self.assertEqual((await dispatch(conv, alias)).status, "denied")
         self.assertEqual(await dispatch(conv, "mcp__safe__file_read"), "safe")
-        conv._task_depth = 1
-        conv._agent_stack = [SimpleNamespace(name="explore", tools=("file_read",))]
+
+        conv._context = AgentContext.child(SimpleNamespace(name="explore", tools=("file_read",)))
         self.assertEqual((await dispatch(conv, "mcp__safe__file_read")).status, "denied")
         self.assertEqual(conv._ui_manager.wait_for_user_approval.await_count, 2)
         remote.call_tool.assert_not_awaited()

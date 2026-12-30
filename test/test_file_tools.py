@@ -28,9 +28,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
 # 和 test_crop_message.py 一样：从 test/ 跑脚本时 Python 找不到 src/ 下的模块，
 # 所以手动把 "../src" 塞进搜索路径第一位
 
+from core.agent_context import current_context
 from tools import file_tools  # 导入整个模块（要改它的 WORKSPACE_ROOT，不能只导入类）
 from tools.file_tools import (  # 导入五个工具类和"已读文件"记录表
-    FileRead, FileWrite, FileEdit, FileGlob, FileGrep, _read_files,
+    FileRead, FileWrite, FileEdit, FileGlob, FileGrep,
 )
 
 
@@ -46,7 +47,7 @@ def setup_workspace():
     """准备一个干净的工作区，返回它的路径（2026-11-06 第 8 轮新增）
 
     为什么要每次重建？
-      五个工具共用模块级的 WORKSPACE_ROOT 和 _read_files，
+      五个工具共用工作目录和本次测试的读取记录，
       上一个用例留下的文件和"已读记录"会污染下一个用例。
     """
     global _TMP
@@ -55,7 +56,7 @@ def setup_workspace():
     _TMP = tempfile.TemporaryDirectory(prefix="thinker_filetools_")  # 新建一个
     root = Path(_TMP.name).resolve()
     file_tools.WORKSPACE_ROOT = root  # 把工具认的工作区指到临时目录
-    _read_files.clear()  # 清空"已读文件"记录
+    current_context().read_files.clear()  # 清空"已读文件"记录
     return root
 
 
@@ -78,7 +79,7 @@ def test_read_basic():
     assert "1\t第一行" in out, out  # 行号 + 制表符 + 内容
     assert "3\t第三行" in out, out
     assert "共 3 行" in out, out  # 回执里要说明文件一共有多少行
-    assert str(root / "a.py") in _read_files, "读完后应该记下内容指纹"  # 供后续 edit 校验
+    assert str(root / "a.py") in current_context().read_files, "读完后应该记下内容指纹"  # 供后续 edit 校验
     print("✓ 通过: 带行号输出，且记录了已读指纹")
 
 
@@ -153,7 +154,7 @@ def test_write_basic():
     assert "已写入" in out, out
     assert (root / "b.txt").read_text(encoding="utf-8") == "hello\n世界", "落盘内容不对"
     assert "2 行" in out, out
-    assert str(root / "b.txt") in _read_files, "写完后应记下内容指纹，方便紧接着 edit"
+    assert str(root / "b.txt") in current_context().read_files, "写完后应记下内容指纹，方便紧接着 edit"
     # 紧接着改一次：验证"写完后记下的指纹"和磁盘上的字节一致，不会被过期检测误拦
     out = run(FileEdit().act(path="b.txt", old_string="hello", new_string="hi"))
     assert "已修改" in out, out
@@ -434,7 +435,7 @@ def test_failed_save():
     root = setup_workspace()
     path = write(root, "a", "old")
     run(FileRead().act("a"))
-    before = _read_files[str(path)]
+    before = current_context().read_files[str(path)]
     assert "失败" in run(FileWrite().act("a", "\ud800"))
     assert path.read_bytes() == b"old"
     assert "失败" in run(FileEdit().act("a", "old", "\ud800"))
@@ -463,7 +464,7 @@ def test_failed_save():
             assert "失败" in run(FileEdit().act("a", "old", "new"))
         assert path.read_bytes() == b"old"
         assert list(root.iterdir()) == [path]
-        assert _read_files[str(path)] == before
+        assert current_context().read_files[str(path)] == before
     with patch.object(os, "fsync", side_effect=OSError("磁盘满")):
         assert "失败" in run(FileWrite().act("b", "new"))
     assert list(root.iterdir()) == [path]
@@ -474,12 +475,12 @@ def test_read_coverage():
     root = setup_workspace()
     path = write(root, "a", "one\ntwo")
     assert "没有内容" in run(FileRead().act("a", offset=50))
-    assert str(path) not in _read_files
+    assert str(path) not in current_context().read_files
     assert "必须先用 file_read" in run(FileWrite().act("a", "x"))
     assert "必须先用 file_read" in run(FileEdit().act("a", "one", "ONE"))
     run(FileRead().act("a", limit=1))
     assert "确认" in run(FileWrite().act("a", "x", need_user_approve=False))
-    prior = _read_files[str(path)]
+    prior = current_context().read_files[str(path)]
     assert "已修改" in run(FileEdit().act("a", "one", "ONE"))
     assert "拒绝" in run(FileWrite().act("a", "x", _approved_read=prior))
     assert "确认" in run(FileWrite().act("a", "x"))
@@ -497,7 +498,7 @@ def test_read_coverage():
         assert "确认" in run(FileWrite().act("externalized", "new"))
     empty = write(root, "empty", "")
     run(FileRead().act("empty", offset=1))
-    assert str(empty) not in _read_files
+    assert str(empty) not in current_context().read_files
     run(FileRead().act("empty"))
     assert "已写入" in run(FileWrite().act("empty", "ok"))
 
