@@ -117,17 +117,13 @@ def test_description_forbids_trivial_delegation():
 
 
 def test_description_drops_fake_parallel_promise():
-    """⑤ 说明书不能承诺并行（当前实现是串行的）
-
-    task.py 的说明书原来写着"能并行就并行，性能最好"，但
-    Conversation 是单例 + 一页消息栈，一次只能跑一个子 agent。
-    承诺做不到的事，会让模型一次发好几个 task，然后干等着。
-    """
+    """第 46 轮只允许连续的独立内置查询，保留对串行边界的提示。"""
     task = fresh_task()
     description = task._tool_description()
     assert "能并行就并行" not in description, "说明书还在承诺并行"
-    assert "依次执行" in description, "说明书没说明多个 task 是依次执行的"
-    print("  ✓ 并行承诺已改为「依次执行」")
+    assert "依次执行" in description and "审批" in description and "写入" in description
+    assert all(term in description for term in ("只读", "explore", "plan", "code-reviewer", "并行", "依赖"))
+    print("  ✓ 说明书列出只读合批的条件和串行边界")
 
 
 def test_unknown_type_returns_available_list():

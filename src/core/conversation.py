@@ -30,6 +30,7 @@ from core.agent_context import AgentContext, current_context, new_session_contex
 from tools.todo_write import restored_todos
 from core.api_client import APIClient, StreamReadError, ThinkingChunk, ToolCallChunk  # 导入 API 客户端：真正发请求给大模型的家伙；后两个是"模型还在动"的心跳
 from core.commands import REGISTRY, handle_command, is_command  # 【第 14 轮】斜杠命令：在消息进历史之前截下来；【第 16 轮】REGISTRY 供 Tab 补全
+from core.foreground import ForegroundBatch, collect_tasks, eligible, run_child, trusted_reader, has_hooks
 from core.hooks import HookRunner  # 【第 32 轮】生命周期 hook（SessionStart / PreToolUse / PostToolUse / SessionEnd）
 from core.limits import MAX_TOOL_OUTPUT_CHARS  # 【第 9 轮】输出上限统一到一处，不再各处各写一个数
 from core.history.request_budget import (
@@ -37,7 +38,7 @@ from core.history.request_budget import (
 )
 from core.model_window import resolve_window_size
 from core.message_repair import repair_dangling_tool_calls  # 【第 37 轮】发请求前兜底补齐悬空工具调用
-from core.tool_output_store import save_tool_output, session_key_from_store  # 【第 37 轮】长工具输出落盘，留路径给模型回读
+from core.tool_output_store import output_scope, save_tool_output, session_key_from_store  # 【第 37 轮】长工具输出落盘，留路径给模型回读
 # 【2026-11-12 第 33 轮】工作模式：四档定义、循环切换、给模型看的提示文案。
 #   注意这里只 import 纯数据和纯函数，模式状态本身存在 Conversation 实例上——
 #   状态必须跟着会话走，放模块级全局会让子 agent 和 /resume 串味。
@@ -520,6 +521,8 @@ class Conversation:
         测试可能先 __new__ 造裸对象、不走 __init__，那种对象上没有这个属性。
         返回默认档是安全方向——问得最多的那一档。
         """
+        if hasattr(self, "_parent"):
+            return self._parent.mode
         return getattr(self, "_mode", MODE_DEFAULT)
 
     def set_mode(self, raw) -> tuple:
@@ -1061,8 +1064,14 @@ class Conversation:
         # Handle tool calls
         if hasattr(response_message, 'tool_calls') and response_message.tool_calls is not None and len(response_message.tool_calls) > 0:
             # 情况 A：模型要用工具（可能一次要用好几个）
+            self._batch_interrupted = False
             await self._handle_tool_calls(response_message.tool_calls)  # 一个个执行
             # Update token usage in history manager
+            if self._batch_interrupted:
+                self._ui_manager.print_info("前台批次已中断。已完成的汇报已保留。")
+                user_input = await self._read_user_input()
+                self.add_message(self._user_message(user_input))
+                return True
             self._print_context_window_and_total_cost()  # 打印"上下文用了百分之几、一共花了多少钱"
             return True  # 【第 8 轮】交给外层 while 再转一圈：把工具结果发给模型，让它接着说
         else:
@@ -1172,6 +1181,8 @@ class Conversation:
         调模型失败时由 HistoryManager 保留原历史。
         """
         model = self._api_client.summary_model
+        if self.context.job is not None and getattr(self._api_client, "_summary_inherits", False):
+            model = self.context.model
         window = resolve_window_size(model)
         system = {"role": "system", "content": [{"type": "text", "text": SUMMARY_SYSTEM_PROMPT}]}
         limit = window - output_reserve(window) - message_cost([system]) - 16
@@ -1192,19 +1203,13 @@ class Conversation:
         if cached and cached[0] == key:
             return cached[1]
 
-        loop = asyncio.get_running_loop()  # 拿到当前的事件循环
-        message, _ = await loop.run_in_executor(
-            None,
-            self._api_client.get_completion,
-            request,
-            model,
-        )
-        # 为什么要用 run_in_executor？
-        #   get_completion 是"同步"的（会一直等到接口返回）。
-        #   直接在异步函数里调用，会把整个事件循环卡住，界面就不动了。
-        #   丢到线程池里跑，界面上还能继续转圈。
-
-        # APIClient 已累计摘要费用。摘要窗口的 usage 不覆盖主对话的用量。
+        if self.context.job is not None:
+            message, _ = await self.context.job.request(
+                lambda: self._api_client.get_completion(request, model)
+            )
+        else:
+            message, _ = await asyncio.to_thread(self._api_client.get_completion, request, model)
+        # APIClient 已经计费，摘要用量保留在摘要请求一侧。
         summary = (message.content or "").strip()
         if summary:
             self.context.last_summary = (key, summary)
@@ -1373,7 +1378,40 @@ class Conversation:
         total = len(tool_calls)
         while len(results) < total:
             start = len(results)
+            tasks = collect_tasks(self, tool_calls, parsed, start)
+            if tasks:
+                foreground = ForegroundBatch(self)
+                try:
+                    outputs = await foreground.run(tasks)
+                except asyncio.CancelledError:
+                    outputs = foreground.outputs()
+                    for index in range(start, total):
+                        offset = index - start
+                        output = outputs[offset] if offset < len(outputs) else asyncio.CancelledError()
+                        self._finish_tool_call(tool_calls[index], parsed[index], output, index == total - 1)
+                    raise
+                for (call, args), output in zip(tasks, outputs):
+                    results.append(self._finish_tool_call(call, args, output, len(results) == total - 1))
+                if foreground.interrupted:
+                    # 用户在前台按 Esc 后，本轮后面的串行写操作也不能再启动。
+                    for index in range(len(results), total):
+                        results.append(self._finish_tool_call(tool_calls[index], parsed[index],
+                                                              asyncio.CancelledError(), index == total - 1))
+                    self._batch_interrupted = True
+                    break
+                continue
             batch, _ = self._collect_parallel_batch(tool_calls, parsed, start)
+            if batch:
+                # 来自外部的同名条目不能继承内置文件查询的合批资格。
+                for position, (call, args) in enumerate(batch):
+                    try:
+                        entry = self._tool_manager.resolve_tool(call.function.name)
+                    except KeyError:
+                        batch = batch[:position]
+                        break
+                    if not trusted_reader(entry):
+                        batch = batch[:position]
+                        break
             if not batch:
                 batch = [(tool_calls[start], parsed[start])]
 
@@ -1423,6 +1461,8 @@ class Conversation:
             result = output
 
         text = str(result)
+        if getattr(result, "logs", ()):
+            text = self._command_preview(result)
         if result.status == "cancelled":
             self._ui_manager.print_warning(text)
         elif isinstance(args, ToolFailure):
@@ -1436,6 +1476,28 @@ class Conversation:
         self._add_tool_response(call, text, is_last)
         return result
 
+    def _command_preview(self, result):
+        text = str(result)
+        # 给历史保留两条管道各自的头尾；避免第 37 轮把预览另存成“完整输出”。
+        refs = "\n".join(log.reference() for log in result.logs)
+        preview = text.replace(refs, "", 1)
+        budget = max(0, MAX_TOOL_OUTPUT_CHARS - len(refs) - 96)
+        if len(preview) > budget:
+            left, divider, right = preview.partition("标准错误：\n")
+            if divider:
+                half = budget // 2
+                preview = self._stream_preview(left, half) + divider + self._stream_preview(right, half)
+            else:
+                preview = self._stream_preview(preview, budget)
+        return refs + "\n" + preview
+
+    @staticmethod
+    def _stream_preview(text, budget):
+        if len(text) <= budget:
+            return text
+        cut = budget // 2
+        return text[:cut] + "\n… [命令预览] …\n" + text[len(text)-cut:]
+
     def _is_tool_allowed(self, tool_name: str) -> bool:
         """即使模型绕过了工具清单，执行时也要独立检查子任务权限。"""
         agent = self.current_agent
@@ -1445,18 +1507,29 @@ class Conversation:
             return False
         return agent is None or agent.tools is None or tool_name in agent.tools
 
-    async def _execute_tool(self, tool_call, args) -> ToolResult:
-        """每次调用只判定一次权限。拒绝时不调用工具，只有成功才运行 PostToolUse。"""
+    async def _execute_tool(self, tool_call, args, *, foreground=None) -> ToolResult:
+        """在执行前检查授权，对排队或等待确认的前台调用再次核对来源及当前模式。"""
         if isinstance(args, ToolFailure):
             return args
         name = tool_call.function.name
+        ui = foreground[-1] if foreground is not None else self._ui_manager
+        if self.context.job is not None:
+            if not self._is_tool_allowed(name):
+                return ToolResult(f"只读子任务禁止使用 {name}", "denied")
+            entry = self._tool_manager.resolve_tool(name)
+            if not trusted_reader(entry) or self._reader_bindings.get(name) is not entry or has_hooks(self, name):
+                return ToolResult(f"只读工具 {name} 的来源已经变化", "denied")
+        if foreground is not None:
+            entry, spec, handle, events = foreground
+            if self._tool_manager.resolve_tool(name) is not entry:
+                return ToolResult("任务登记已变更，已停止执行。", "denied")
         if name == "file_write":
             # 只有本地的二次确认才能生成这个凭据。
             args.pop("_approved_read", None)
         hook_reason = await self._pre_tool_hooks(name, args.copy())
         if hook_reason:
-            self._ui_manager.show_preparing_tool(name, args)
-            self._ui_manager.print_warning(f"被 hook 拦下：{hook_reason}")
+            ui.show_preparing_tool(name, args)
+            ui.print_warning(f"被 hook 拦下：{hook_reason}")
             return ToolResult(f"这次调用被 PreToolUse hook 拒绝，工具没有执行。\n原因：{hook_reason}", "denied")
 
         if not self._is_tool_allowed(name):
@@ -1464,51 +1537,72 @@ class Conversation:
             reason = f"工具 '{name}' 对当前子 agent（{getattr(agent, 'name', '未知类型')}）不可用。"
             if callable(getattr(agent, "tools_text", None)):
                 reason += f"\n当前可用的工具：{agent.tools_text()}。"
-            self._ui_manager.print_warning(reason)
+            ui.print_warning(reason)
             return ToolResult(reason, "denied")
 
         entry = self._tool_manager.resolve_tool(name)
         decision = classify(entry.name, args, self.mode, entry.readonly_hint, is_mcp=entry.is_mcp)
+        if foreground is not None and decision.need_approval:
+            return ToolResult("计划发生变化，需要人工审批，请单独发起。", "denied")
         if decision.is_denied:
-            shown = self._ui_manager.format_tool_call(name, args)
-            self._ui_manager.print_warning(f"已拦截（计划模式）：{shown}")
+            shown = ui.format_tool_call(name, args)
+            ui.print_warning(f"已拦截（计划模式）：{shown}")
             return ToolResult(f"这次调用被拦截，工具没有执行。\n{decision.reason}", "denied")
 
-        args.pop("need_user_approve", None)
-        self._ui_manager.show_preparing_tool(name, args)
+        requested = args.pop("need_user_approve", None)
+        require_confirmation = decision.need_approval or (self.context.job is not None and requested)
+        ui.show_preparing_tool(name, args)
         if decision.is_high_risk and decision.need_approval:
-            self._ui_manager.print_warning(f"高危操作（{decision.reason}）：回车将默认拒绝，确认执行请输入 y。")
+            ui.print_warning(f"高危操作（{decision.reason}）：回车将默认拒绝，确认执行请输入 y。")
         elif decision.is_high_risk:
-            self._ui_manager.print_warning(f"自动模式执行高危操作（{decision.reason}）")
+            ui.print_warning(f"自动模式执行高危操作（{decision.reason}）")
 
-        if decision.need_approval:
-            approved, reason = await self._ui_manager.wait_for_user_approval(default_yes=not decision.is_high_risk)
+        if require_confirmation:
+            approved, reason = await ui.wait_for_user_approval(default_yes=not decision.is_high_risk)
             if not approved:
-                self._ui_manager.show_tool_denied(reason)
+                ui.show_tool_denied(reason)
                 return ToolResult(f"用户拒绝执行这个工具。用户的说明：{reason}", "denied")
 
         execution_args = args
         if name == "file_write":
             partial = partial_read_for(args.get("path"))
             if partial is not None:
-                self._ui_manager.print_warning(
+                ui.print_warning(
                     f"只看过 {args['path']} 的部分内容，整体覆盖会替换未展示的内容。"
                     "回车默认拒绝，确认覆盖请输入 y。"
                 )
-                approved, reason = await self._ui_manager.wait_for_user_approval(default_yes=False)
+                approved, reason = await ui.wait_for_user_approval(default_yes=False)
                 if not approved:
-                    self._ui_manager.show_tool_denied(reason)
+                    ui.show_tool_denied(reason)
                     return ToolResult(f"用户拒绝覆盖未完整读取的文件。{reason}", "denied")
                 execution_args = dict(args, _approved_read=partial)
 
-        result = ToolResult.from_output(await self._tool_manager.run_tool(entry, **execution_args))
+        if self.context.job is not None:
+            current = self._tool_manager.resolve_tool(name)
+            if current is not entry or not trusted_reader(current) or has_hooks(self, name):
+                return ToolResult("只读工具已变更，已取消调用。", "denied")
+            fresh = classify(entry.name, args, self.mode, entry.readonly_hint, is_mcp=entry.is_mcp)
+            if fresh.is_denied or (fresh.need_approval and not require_confirmation):
+                return ToolResult(f"当前模式已收紧，已停止 {name}。", "denied")
+        if foreground is not None:
+            latest = eligible(self, tool_call, args)
+            if not latest or latest[0] is not entry or latest[1] is not spec:
+                return ToolResult("审批期间模式或工具登记已改变。", "denied")
+            result = await run_child(self, spec, args["prompt"], handle, events)
+        else:
+            session = getattr(self, "_output_namespace", None) or session_key_from_store(getattr(self, "_session", None))
+            token = output_scope.set((session, getattr(tool_call, "id", "call")))
+            try:
+                result = ToolResult.from_output(await self._tool_manager.run_tool(entry, **execution_args))
+            finally:
+                output_scope.reset(token)
         if result.status != "success":
             return result
         try:
             extra = await self._post_tool_hooks(name, args, result)
         except Exception as exc:
             # 工具可能已经写盘。后置脚本异常不能让模型误以为需要重试写入。
-            self._ui_manager.print_warning(f"PostToolUse 执行异常：{exc}")
+            ui.print_warning(f"PostToolUse 执行异常：{exc}")
             return result
         return result.with_note(extra) if extra else result
 
@@ -1558,6 +1652,8 @@ class Conversation:
           不能因为磁盘满/权限问题把整轮对话弄崩；因此失败时打印告警后用旧的
           截断文本继续（信息少了点，但对话能用）。
         """
+        if getattr(content, "logs", ()):
+            return self._command_preview(content)
         text = content if isinstance(content, str) else str(content)  # 和旧函数保持同样的文本化口径
         if len(text) <= MAX_TOOL_OUTPUT_CHARS:  # 没超限，原样返回——短输出不需要落盘
             return text
@@ -1565,14 +1661,15 @@ class Conversation:
         call_id = (
             tool_call.get("id") if isinstance(tool_call, dict) else getattr(tool_call, "id", "")
         ) or "call"
-        session_key = session_key_from_store(getattr(self, "_session", None))
+        session_key = getattr(self, "_output_namespace", None) or session_key_from_store(getattr(self, "_session", None))
         try:
             path = save_tool_output(text, session_key, str(call_id))
         except Exception as exc:  # 磁盘满/目录只读/权限等：告警后退回旧截断，绝不打断对话
-            print(
-                f"[工具输出外置] 完整输出保存失败（{type(exc).__name__}: {exc}），已退回截断版。",
-                file=sys.stderr,
-            )
+            detail = f"工具输出保存失败（{type(exc).__name__}），已使用截断结果。"
+            if self.context.job is not None:
+                self._ui_manager.print_warning(detail)
+            else:
+                print(detail, file=sys.stderr)
             return self._truncate_tool_output(text)
 
         head_length = int(MAX_TOOL_OUTPUT_CHARS * 0.7)  # 开头保留 70%（通常能看出命令在干什么）

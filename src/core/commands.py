@@ -621,7 +621,7 @@ async def cmd_clean(conversation, args: str) -> None:
         "要怎么处理这些旧会话？",
         [
             "压缩归档（数据不丢，/resume 里仍然看得到）",
-            "删除（不可恢复）",
+            "删除会话及其命令日志（不可恢复）",
         ],
     )
 

@@ -536,6 +536,7 @@ class SessionStore:
     @classmethod
     def delete_sessions(cls, paths, *, versions=None, active=None) -> dict:
         """只删除确认清单中仍未发生变化的文件。"""
+        from core.tool_output_store import clean_command_logs, session_key_from_path
         report = {"count": 0, "freed_bytes": 0, "failed": []}
         for raw in paths:
             path = Path(raw)
@@ -544,6 +545,10 @@ class SessionStore:
                 path.unlink()
                 report["count"] += 1
                 report["freed_bytes"] += original.st_size
+                try:
+                    report["freed_bytes"] += clean_command_logs(session_key_from_path(path))
+                except OSError as exc:
+                    report["failed"].append(f"{path.name} 的命令日志清理失败（{exc}）")
             except OSError as exc:
                 report["failed"].append(f"{path.name}（{exc}）")
         return report

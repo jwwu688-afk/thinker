@@ -35,6 +35,9 @@
 import hashlib  # 文件名被清洗/截断后可能撞名，用短哈希兜底唯一性
 import os  # 临时文件 + os.replace 做原子替换
 import re  # 清洗文件名里不安全的字符
+from contextvars import ContextVar
+from threading import Lock
+from uuid import uuid4
 from pathlib import Path  # 路径操作
 from typing import Optional  # 类型标注
 
@@ -98,6 +101,10 @@ def session_key_from_store(session: object) -> str:
     path = getattr(session, "path", None)  # SessionStore 一定有个 path 属性
     if path is None:
         return "detached"
+    return session_key_from_path(path)
+
+
+def session_key_from_path(path):
     name = Path(path).name
     # 兼容归档后缀（.jsonl.gz）和正常后缀（.jsonl）：按最长后缀先剥
     if name.endswith(".jsonl.gz"):
@@ -133,3 +140,123 @@ def save_tool_output(text: str, session_key: str, tool_call_id: str) -> Path:
         handle.write(text)
     os.replace(tmp, target)  # 原子替换（Windows 上同盘符覆盖也成立）
     return target.resolve()
+
+
+# 跟随当前协程，工具参数里不接受模型指定的存储目录。
+output_scope = ContextVar("output_scope", default=("detached", "call"))
+MAX_STREAM_BYTES = 16 * 1024 * 1024
+MAX_SESSION_BYTES = 64 * 1024 * 1024
+_publish_lock = Lock()
+_stream_name = re.compile(r".+\.[0-9a-f]{32}\.(stdout|stderr)\.log")
+
+
+def _directory(session_key):
+    base = Path(TOOL_RESULTS_DIR).expanduser().resolve()
+    folder = base / _safe_component(session_key, "detached")
+    if folder.is_symlink() or folder.resolve() != folder:
+        raise OSError("无效的会话目录")
+    return folder
+
+
+def clean_command_logs(session_key):
+    """用户确认删除旧会话后，清理对应命令日志及异常退出遗留的暂存文件。"""
+    folder = _directory(session_key)
+    freed = 0
+    with _publish_lock:
+        if folder.is_dir():
+            for path in folder.iterdir():
+                name = path.name.removesuffix(".tmp")
+                if _stream_name.fullmatch(name) and not path.is_symlink() and path.is_file():
+                    size = path.stat().st_size
+                    path.unlink()
+                    freed += size
+    return freed
+
+
+class CommandLog:
+    """每条管道一个写入器。写入失败后仍持续排空管道，由调用方维护预览。"""
+
+    def __init__(self, name):
+        if name not in ("stdout", "stderr"):
+            raise ValueError("未知的命令输出流")
+        self.name = name
+        self.total = 0
+        self.path = None
+        self.error = ""
+        self._handle = None
+        self._tmp = None
+
+    def write(self, data):
+        if self.error:
+            return
+        if self.total > MAX_STREAM_BYTES:
+            self.error = "超过单流容量上限"
+            self.abort()
+            return
+        try:
+            if self._handle is None:
+                session, call = output_scope.get()
+                folder = _directory(session)
+                folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                name = f"{_safe_component(call, 'call')}.{uuid4().hex}.{self.name}.log"
+                tmp = folder / (name + ".tmp")
+                flags = os.O_EXCL | os.O_CREAT | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+                descriptor = os.open(tmp, flags, 0o600)
+                self._tmp = tmp
+                try:
+                    self._handle = os.fdopen(descriptor, "wb")
+                except OSError:
+                    os.close(descriptor)
+                    raise
+            if self._handle.write(data) != len(data):
+                raise OSError("写入不完整")
+        except OSError as exc:
+            self.error = f"保存失败（{type(exc).__name__}）"
+            self.abort()
+
+    def publish(self, head, tail):
+        if not self._handle and not self.error:
+            if len(head) + len(tail) != self.total:
+                self.error = "缺少原始字节"
+                return
+            self.write(head + tail)
+        if self.error or not self._handle:
+            return
+        try:
+            self._handle.close()
+            if self._tmp.stat().st_size != self.total:
+                self.error = "落盘字节数不符"
+                return
+            target = self._tmp.with_suffix("")
+            with _publish_lock:
+                used = sum(p.stat().st_size for p in target.parent.iterdir()
+                           if _stream_name.fullmatch(p.name) and not p.is_symlink())
+                if used + self.total > MAX_SESSION_BYTES:
+                    self.error = "超过会话容量上限"
+                    return
+                os.replace(self._tmp, target)
+                self.path = target
+        except OSError as exc:
+            self.error = f"保存失败（{type(exc).__name__}）"
+        finally:
+            self.abort()
+
+    def abort(self):
+        if self._handle is not None:
+            try:
+                self._handle.close()
+            except OSError:
+                pass
+            self._handle = None
+        if self._tmp is not None:
+            try:
+                self._tmp.unlink(missing_ok=True)
+                self._tmp = None
+            except OSError:
+                self.error = "临时文件清理失败"
+
+    def reference(self):
+        label = f"{self.name}（{self.total} 字节）"
+        if self.path:
+            return f"{label} 完整原文已保存到：{self.path}"
+        return f"{label} 原文不完整，仅有预览：{self.error}"

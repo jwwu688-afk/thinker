@@ -14,6 +14,8 @@
 
 from openai import APIConnectionError, APIStatusError, OpenAI  # 导入 OpenAI 官方 SDK，用它来发请求（兼容任何 OpenAI 格式的接口）
 from typing import Dict, Any, Optional, Generator, List, Tuple  # 导入类型标注工具，只为让代码更易读
+import threading
+from core.agent_context import current_context
 import json  # 导入 json 库，用来处理 JSON 格式的数据（大模型返回的东西就是 JSON）
 import os  # 导入 os 库，用来读取环境变量（比如 API 密钥）
 import time  # 【第 30 轮】给"工具参数生成"心跳做节流计时，见 ToolCallChunk
@@ -379,7 +381,14 @@ class APIClient:
 
         return [], "（没有可用的模型清单）", error
 
+    _usage_lock = threading.Lock()
+
     def _record_usage(self, token_usage):
+        # 多个模型流在不同执行器线程完成，共用总账的读改写需要一次完成。
+        with self._usage_lock:
+            self._accumulate_usage(token_usage)
+
+    def _accumulate_usage(self, token_usage):
         """把一次请求的用量记到总账上（2026-11-06 第 6 轮新增；第 8.2 轮补了分母）
 
         记三样东西：
@@ -477,6 +486,8 @@ class APIClient:
         request_params["stream_options"] = {"include_usage": True}
         # 额外要求：最后也要告诉我用了多少 token（不加这句，流式模式下往往拿不到用量）
 
+        # 建连期间也可能收到 Esc。保留本次控制器，让迟到的响应一建立就关闭。
+        control = current_context().stream_control
         try:
             stream = self.client.chat.completions.create(**request_params)
         except Exception as exc:
@@ -485,6 +496,8 @@ class APIClient:
         token_usage = None
         finish_reason = None
         try:
+            if control is not None and not control.bind(stream):
+                return
             full_content = ""  # 攒文字用的字符串，最后拼成完整的回复
             # 并行分片允许交错到达，末尾按 index 排序后再验证是否缺项。
             tool_calls = {}
@@ -592,9 +605,12 @@ class APIClient:
         finally:
             # 以本次请求最后收到的累计快照记一次。断流和关闭生成器也走这里。
             try:
-                close = getattr(stream, "close", None)
-                if close is not None:
-                    close()
+                if control is not None:
+                    control.release()
+                else:
+                    close = getattr(stream, "close", None)
+                    if close is not None:
+                        close()
             finally:
                 if token_usage is not None:
                     self._record_usage(token_usage)

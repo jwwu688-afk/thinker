@@ -724,6 +724,24 @@ class HistoryManager(BaseHistoryManager):
         # 投影 = system + 骨架公告 + 近期完整对话。返回的是全新列表，与底层存储解耦。
         return system_messages + [skeleton_notice] + copy.deepcopy(recent)
 
+    def fork_task(self, model, events):
+        """沿用窗口配置和只读工具判断。每个前台子任务独立持有历史和用量。"""
+        child = object.__new__(HistoryManager)
+        BaseHistoryManager.__init__(child)
+        child._ui_manager = events
+        child._compaction_writer = None
+        child._summarizer = None
+        # 仅复制窗口和压缩规则，回调及可变历史显式分配。
+        for setting in ("_repeatable_checker", "_model_max_tokens", "_window_auto", "_compress_threshold",
+                        "_snip_threshold", "_micro_threshold", "_collapse_threshold", "_compact_keep_recent"):
+            setattr(child, setting, getattr(self, setting))
+        child._initialized = True
+        child.messages_history = []
+        child.history_token_usage = []
+        child.start_new_chat()
+        child.update_window_for_model(model)
+        return child
+
     @contextmanager
     def task_page(self, model=None):
         """串行子任务独占一页，进入中途失败也按原深度还原两份账本。"""
@@ -965,6 +983,22 @@ class HistoryManager(BaseHistoryManager):
             # 文案用中文：这句会直接进模型上下文，中文更贴合本项目的沟通习惯，
             #   也方便模型在中文场景下自然理解"这条结果被折叠过、需要就重跑"。
             folded = "[更早的工具结果已折叠，需要完整内容时请重新运行对应工具。]"
+            # 第 37 轮的外置文件记录执行当时的快照。重跑可能读到别的版本。
+            marker = "完整输出已保存到："
+            # 命令默认不可重跑。即使外部策略将它标为可重复，也保留两条流的状态。
+            refs = []
+            if tool_name == "cmd_runner":
+                for line in text[:2400].splitlines()[:3]:
+                    ref = line.removeprefix("工具调用失败，原因：")
+                    if ref.startswith(("stdout（", "stderr（")) and "字节）" in ref:
+                        refs.append(line)
+            if refs:
+                folded = "[命令预览已折叠。]\n" + "\n".join(refs)
+            start_ref = text.find(marker)
+            if not refs and start_ref >= 0:
+                end_ref = text.rfind("（共 ", start_ref, start_ref + 1024)
+                if start_ref < end_ref <= start_ref + 1024:
+                    folded = "[更早的工具结果已折叠。]" + text[start_ref:end_ref] + "，可用 file_read 分段读取。"
             self._set_message_text(msg, folded)
             changed = True
 
@@ -1281,7 +1315,7 @@ class HistoryManager(BaseHistoryManager):
         try:
             summary = await self._summarizer(messages)  # 调用外部注入的摘要函数
         except Exception as e:  # 情况 3
-            print(f"[压缩] 生成摘要失败（{e}），本次不压缩、历史原样保留")
+            self._ui_manager.print_warning(f"生成摘要失败（{e}），保留历史。")
             return None
         if not summary or not summary.strip():  # 模型返回了空内容
             return None

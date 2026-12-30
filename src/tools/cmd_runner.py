@@ -21,6 +21,7 @@ import re  # 【第 15.3 轮】识别"用 shell 做文件查找"的命令，见 
 import sys  # sys 库：这里只用来判断"当前是不是 Windows"（决定用哪种方式杀进程）
 from core.limits import MAX_TOOL_OUTPUT_CHARS  # 【第 9 轮】输出上限统一到一处，不再各写一个数
 from tools.base_tool import BaseTool
+from core.tool_output_store import CommandLog
 from tools.tool_result import ToolFailure, ToolResult
 
 
@@ -39,16 +40,7 @@ MAX_OUTPUT_CHARS = MAX_TOOL_OUTPUT_CHARS
 #   问题在"读完全部"这一步：跑 `dir /s C:\` 或 `npm install` 这类命令，输出可能有几百 MB——
 #   _truncate 是在几百 MB 已经全部进内存之后才执行的，等于防了个寂寞。
 #
-# 现在的方案：边读边收，每个流最多保留 MAX_STREAM_HEAD_BYTES（开头）+
-#   MAX_STREAM_TAIL_BYTES（结尾）两段，中间的字节只计数不保存。
-#   为什么保留头和尾而不是只留头：命令输出的"结论"几乎总在结尾（构建结果、测试汇总、报错堆栈），
-#   只留头会让模型拿不到最有用的那段。
-#
-# 数值怎么定的：上下文层每流最多展示 MAX_OUTPUT_CHARS（默认 30000 字符），
-#   头尾各 200000 字节（约 40 万字节/流）保证了"上下文要用的部分一定在捕获范围内"，
-#   多出来的字节是给"人眼看错误定位"留的余量；单条命令内存占用被钉死在 ~1MB 以内。
-#   为什么按字节而不是按字符：管道读出来就是字节，按字节计数不用边读边解码（多字节字符
-#   可能跨块，按字符算必须维护增量解码器，复杂度不值当；切缝处最多损失一个字符）。
+# 头尾窗口只用于预览。第 47 轮在窗口滚动之前将超长输出写入限额文件。
 STREAM_CHUNK_SIZE = 65536        # 每次从管道读 64KB
 MAX_STREAM_HEAD_BYTES = 200_000  # 每个流保留开头的字节数
 MAX_STREAM_TAIL_BYTES = 200_000  # 每个流保留结尾的字节数
@@ -139,6 +131,7 @@ class CmdRunner(BaseTool):
         timeout = max(1.0, min(timeout, MAX_TIMEOUT))  # 夹在 1 秒到 10 分钟之间
 
         process = None
+        logs = (CommandLog("stdout"), CommandLog("stderr"))
         try:  # 试：跑命令
             # 【2026-11-06 优化】原来用的是同步的 subprocess.run，
             # 命令一跑起来整个程序（包括正在刷新的界面）都会卡住。
@@ -154,8 +147,8 @@ class CmdRunner(BaseTool):
             #     如果先读 stdout 再读 stderr，一旦 stderr 管道被写满（64KB 缓冲区），
             #     子进程会卡在"往 stderr 写"上再也不往下走，stdout 也就再也没有新数据——
             #     经典的管道死锁。两个 task 并发读，谁都不会把对方憋死。
-            stdout_task = asyncio.create_task(self._read_stream(process.stdout))
-            stderr_task = asyncio.create_task(self._read_stream(process.stderr))
+            stdout_task = asyncio.create_task(self._read_stream(process.stdout, logs[0]))
+            stderr_task = asyncio.create_task(self._read_stream(process.stderr, logs[1]))
 
             try:  # 再试一层：等命令跑完，但最多等 timeout 秒
                 # 只等进程退出即可；输出的收集由上面两个读取 task 自己做，
@@ -170,11 +163,11 @@ class CmdRunner(BaseTool):
                 # 杀完之后管道会关闭，读取 task 会自己结束；给 3 秒收尾时间，
                 # 收不回来就取消（极端情况：有个杀不掉的孙进程还攥着管道句柄）。
                 await self._drain_readers((stdout_task, stderr_task))
-                return ToolFailure(f"命令执行超时：等了 {timeout:g} 秒仍未结束，已请求终止进程。")  # 告诉模型"超时了"
+                return ToolFailure(f"命令输出不完整，已丢弃临时日志。命令执行超时：等了 {timeout:g} 秒仍未结束，已请求终止进程。")  # 告诉模型"超时了"
 
             # 进程已退出，管道随后关闭；等两个读取 task 跑完（通常此刻已接近 EOF）。
             # return_exceptions=True：某个流读挂了（比如传输层提前关闭）不炸整个工具，
-            # 把它当"这个流什么都没读到"处理——另一条流的内容仍然有效。
+            # 读取失败的流单独标为不完整，另一条流仍可以保留。
             results = await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
             stdout = self._decode_captured(results[0])  # 标准输出 → 文字（超出预算的中间部分有省略标记）
             stderr = self._decode_captured(results[1])  # 错误输出 → 文字
@@ -188,12 +181,30 @@ class CmdRunner(BaseTool):
                 parts.append(self._truncate(stdout))
             if stderr:
                 parts.append("标准错误：\n" + self._truncate(stderr))
-            errors = [str(item) for item in results if isinstance(item, Exception)]
-            if errors:
-                parts.append("命令输出读取失败：" + "；".join(errors))
+            read_failed = False
+            for log, item in zip(logs, results):
+                if isinstance(item, BaseException):
+                    log.error = f"管道读取失败（{type(item).__name__}）"
+                    read_failed = True
+            if read_failed:
+                parts.append("命令输出读取失败。")
+            # 两个流各自很短，合在一起也可能超过会话上限。
+            if len("\n".join(parts)) > MAX_OUTPUT_CHARS or any(
+                    isinstance(item, tuple) and item[3] for item in results):
+                for log, item in zip(logs, results):
+                    if isinstance(item, BaseException) or not log.total:
+                        continue
+                    log.publish(item[1], item[2])
+            else:
+                # 多字节文本可能越过字节阈值，却能原样放入消息。
+                for log, item in zip(logs, results):
+                    if not isinstance(item, BaseException):
+                        log.error = ""
+            parts.extend(log.reference() for log in logs if log.path or log.error)
             text = "\n".join(parts) or "命令执行成功，但没有产生任何输出。"
-            return ToolResult(text, "failed" if code != 0 or errors else "success",
-                              exit_code=code, stdout=stdout, stderr=stderr)
+            return ToolResult(text, "failed" if code != 0 or read_failed else "success",
+                              exit_code=code, stdout=stdout, stderr=stderr,
+                              logs=tuple(log for log in logs if log.path or log.error))
         except asyncio.CancelledError:
             if process is not None:
                 if process.returncode is None:
@@ -203,9 +214,13 @@ class CmdRunner(BaseTool):
         except Exception as e:
             return ToolFailure(f"cmd_runner 工具执行时发生异常：{e}")
 
+        finally:
+            for log in logs:
+                log.abort()
+
     @staticmethod
-    async def _read_stream(stream) -> tuple:
-        """增量读取一条输出管道：保留头尾、只对中间计数（2026-11-10 新增）
+    async def _read_stream(stream, log=None) -> tuple:
+        """增量读取一条输出管道。头尾用于预览，超出阈值时另存原始字节。
 
         为什么是这个形状（返回四元组而不是直接返回文字）：
           解码要等读完全部字节才能做（多字节字符可能跨块），所以这里只攒字节；
@@ -215,18 +230,25 @@ class CmdRunner(BaseTool):
           · 总量不超过 头预算+尾预算 时：全部保留（绝大多数命令都落在这档）；
           · 超过之后：开头 head 预算固定不动，结尾用滚动窗口只留最后 tail 预算——
             `tail = (tail + chunk)[-MAX:]` 每次裁一刀，成本和窗口大小成正比，恒定有界；
-          · 中间被丢掉的字节只累计总数（dropped），最后以一行省略标记呈现。
+          · dropped 仅统计预览跳过的字节。log 在滚动窗口覆盖字节之前接收原文。
 
         参数 stream：asyncio 的 StreamReader（process.stdout 或 process.stderr）。
         返回 (总字节数, 开头字节, 结尾字节, 被丢弃字节数)。
         """
         head = bytearray()  # 开头部分（命令"在干什么"）
         tail = bytearray()  # 结尾部分（命令"结果如何"——通常才是最有用的）
+        threshold = min(MAX_OUTPUT_CHARS, MAX_STREAM_HEAD_BYTES + MAX_STREAM_TAIL_BYTES)
         total = 0           # 一共读到了多少字节（用于算 dropped）
         while True:
             chunk = await stream.read(STREAM_CHUNK_SIZE)
             if not chunk:  # 读到 EOF：进程端关闭了管道
                 break
+            if log is not None:
+                log.total = total + len(chunk)
+                if total and total <= threshold < log.total:
+                    log.write(head + tail)
+                if log.total > threshold:
+                    log.write(chunk)
             total += len(chunk)
 
             # 还没填满头部预算：先往 head 里塞
@@ -255,7 +277,7 @@ class CmdRunner(BaseTool):
         参数 captured：_read_stream 的返回值；也可能是 gather 塞进来的 Exception
           （某个流读挂了）——这时按"这个流什么都没读到"处理，不让另一条流白读。
         """
-        if isinstance(captured, Exception):  # 读取 task 失败：当空输出处理
+        if isinstance(captured, BaseException):  # 读取 task 失败：当空输出处理
             return ""
         _total, head, tail, dropped = captured
         if dropped <= 0:
@@ -281,6 +303,8 @@ class CmdRunner(BaseTool):
         done, pending = await asyncio.wait(set(tasks), timeout=3)
         for task in pending:  # 3 秒还没结束的：取消，宁可少收一段输出也要按时返回
             task.cancel()
+
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     @staticmethod
     async def _kill_process_tree(process):
@@ -445,7 +469,7 @@ class CmdRunner(BaseTool):
 在当前会话中执行一条 shell 命令，支持超时控制、用户授权和安全措施。
 
 本工具只负责"执行命令"：跑测试、构建、git 操作等。文件操作请用专用工具：
-  - 读文件：file_read（带行号、可分段）
+  - 读文件：file_read（带行号、可分段）。长命令回执含 stdout / stderr 各自的路径时，用 offset 和 limit 回读所需行。仅有预览时要明确说明缺失。
   - 新建或整体重写文件：file_write
   - 改文件里的一小段：file_edit（会返回改动 diff）
   - 按文件名找文件：file_glob

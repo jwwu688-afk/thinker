@@ -14,12 +14,13 @@ class ToolResult(str):
     stderr: str
 
     def __new__(cls, text: str, status: ToolStatus = "success",
-                *, exit_code: Optional[int] = None, stdout: str = "", stderr: str = ""):
+                *, exit_code: Optional[int] = None, stdout: str = "", stderr: str = "", logs=()):
         result = super().__new__(cls, text)
         result.status = status
         result.exit_code = exit_code
         result.stdout = stdout
         result.stderr = stderr
+        result.logs = logs
         return result
 
     @classmethod
@@ -29,7 +30,7 @@ class ToolResult(str):
     def with_note(self, note):
         """追加工具提示和 Hook 输出时保留命令状态及两个输出流。"""
         return ToolResult(self + note, self.status, exit_code=self.exit_code,
-                          stdout=self.stdout, stderr=self.stderr)
+                          stdout=self.stdout, stderr=self.stderr, logs=self.logs)
 
 
 class ToolFailure(ToolResult):

@@ -28,6 +28,8 @@ os.environ.setdefault("OPENAI_BASE_URL", "http://127.0.0.1:1/v1")
 os.environ.setdefault("OPENAI_MODEL", "test-model")
 
 import core.conversation as conversation_module  # noqa: E402
+from tools.file_tools import FileRead, FileGlob, FileGrep
+from tools.tool_manager import ToolRegistration
 from core.history.history_manager import HistoryManager  # noqa: E402
 
 passed = 0
@@ -66,6 +68,10 @@ class FakeTM:
         self.completed = []  # 执行完成的顺序（并发时和开始顺序可能不同）
 
     def resolve_tool(self, name):
+        # 复用真实内置登记，执行阶段仍用下面的可控异步函数模拟磁盘。
+        for kind in (FileRead, FileGlob, FileGrep):
+            if name == kind.get_tool_name():
+                return ToolRegistration(name, kind())
         return types.SimpleNamespace(name=name, readonly_hint=False, is_mcp=False)
 
     async def run_tool(self, entry, **kwargs):

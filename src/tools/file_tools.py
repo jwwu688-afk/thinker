@@ -60,6 +60,7 @@ import re  # file_grep 用的正则表达式
 import stat
 import tempfile
 from dataclasses import dataclass
+from typing import Optional
 from pathlib import Path  # 路径对象，处理绝对路径 / 相对路径比字符串方便
 
 from core.limits import MAX_TOOL_OUTPUT_CHARS
@@ -99,9 +100,14 @@ _ENCODINGS = ("utf-8", "gbk", locale.getpreferredencoding(False))
 
 @dataclass(frozen=True)
 class _ReadRecord:
-    digest: bytes
+    digest: Optional[bytes]
     encoding: str
     complete: bool
+    version: tuple = ()
+
+
+def _version(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def partial_read_for(path):
@@ -174,8 +180,13 @@ def _digest(raw: bytes) -> bytes:
 
 
 def _check_version(path: Path, record: _ReadRecord) -> bytes:
+    before = _version(path.stat()) if record.version else None
     raw = path.read_bytes()
-    if _digest(raw) != record.digest:
+    if record.version:
+        # 分段预览没有全文件摘要。编辑前取得完整快照，写回时再比对摘要。
+        if before != record.version or _version(path.stat()) != record.version:
+            raise ValueError("文件在分段读取后已变化，请重新读取。")
+    elif _digest(raw) != record.digest:
         raise ValueError("文件在你读取之后被改动过，已拒绝写入。请用 file_read 重新读取。")
     return raw
 
@@ -276,6 +287,75 @@ def _approval_param(default: bool, description: str) -> dict:
 # 二、file_read：读文件
 # -----------------------------------------------------------------------------
 
+async def _read_io(operation, *args):
+    """前台任务将真实读取线程交给调度器跟踪，主会话继续使用原线程池。"""
+    job = current_context().job
+    if job is not None:
+        return await job.io(lambda: operation(*args))
+    return await asyncio.to_thread(operation, *args)
+
+
+# 超过这个大小时，读页只记录版本信息；真正准备写入时才读取完整快照。
+_PAGE_THRESHOLD_BYTES = 128 * 1024
+
+
+def _read_page(path, offset, limit):
+    """分页扫描到目标行即停。readline 带上限，单行再长也只留可展示的前缀。"""
+    with path.open("rb") as source:
+        version = _version(os.fstat(source.fileno()))
+        sample = source.read(1024)
+        if _is_binary(sample):
+            return ToolFailure(f"这是二进制文件，无法按文本读取：{path}")
+        encodings = ("utf-8-sig",) if sample.startswith(b"\xef\xbb\xbf") else _ENCODINGS
+        for encoding in dict.fromkeys(encodings):
+            source.seek(0)
+            try:
+                return _scan_page(source, path, encoding, offset, limit, version)
+            except (UnicodeError, LookupError):
+                continue
+        return ToolFailure("无法无损解码该段日志，请确认文件编码。")
+
+
+def _scan_page(source, path, encoding, offset, limit, version):
+    from io import TextIOWrapper
+
+    reader = TextIOWrapper(source, encoding=encoding, newline=None)
+    rows = []
+    displayed = 0
+    consumed = 0
+    try:
+        while consumed < offset + limit:
+            piece = reader.readline(MAX_LINE_CHARS + 1)
+            if not piece:
+                break
+            consumed += 1
+            prefix = piece.rstrip("\n")
+            length = len(prefix)
+            # 以有界块跳过超长行，防止普通 readline() 分配整行内存。
+            while piece and not piece.endswith("\n"):
+                piece = reader.readline(8192)
+                length += len(piece.rstrip("\n"))
+            if consumed <= offset:
+                continue
+            line = prefix[:MAX_LINE_CHARS]
+            if length > MAX_LINE_CHARS:
+                line += f" …[本行过长，已截断 {length - MAX_LINE_CHARS} 个字符]"
+            rows.append(f"{consumed:>6}\t{line}")
+            displayed += len(rows[-1]) + 1
+            if displayed >= MAX_TOOL_OUTPUT_CHARS:
+                break
+        more = bool(reader.read(1))
+    finally:
+        reader.detach()
+    if _version(os.fstat(source.fileno())) != version:
+        return ToolFailure("分段读取时文件已变化，请重试。")
+    if not rows:
+        return f"文件 {_relative(path)} 共 {consumed} 行，请调小 offset。"
+    hint = f"下一段用 offset={consumed}。" if more else "已到文件末尾。"
+    output = "\n".join(rows) + f"\n（文件 {_relative(path)} 第 {offset + 1}-{consumed} 行。{hint}）"
+    return str(path), _ReadRecord(None, encoding, False, version), output
+
+
 class FileRead(BaseTool):
     """读文件，输出带行号，可分段读取"""
 
@@ -306,12 +386,12 @@ class FileRead(BaseTool):
         """
         # 工作线程只准备结果。取消等待时，不给没交付的读取发放覆盖权限。
         records = current_context().read_files
-        result = await asyncio.to_thread(self._act, path, offset, limit)
+        result = await _read_io(self._act, path, offset, limit)
         if isinstance(result, str):
             return result
         key, record, output = result
         previous = records.get(key)
-        if previous and previous.digest == record.digest and previous.complete:
+        if previous and record.digest is not None and previous.digest == record.digest and previous.complete:
             return output
         records[key] = record
         if not record.complete:
@@ -338,6 +418,12 @@ class FileRead(BaseTool):
             return ToolFailure("参数错误：offset 和 limit 必须是整数。")
         offset = max(0, offset)  # 负数当成 0
         limit = max(1, min(limit, MAX_READ_LINES))  # 夹在 1 到 2000 之间
+
+        try:
+            if resolved.stat().st_size > _PAGE_THRESHOLD_BYTES or resolved.name.endswith((".stdout.log", ".stderr.log")):
+                return _read_page(resolved, offset, limit)
+        except (OSError, ValueError) as exc:
+            return ToolFailure(f"读取文件失败：{exc}")
 
         raw, text, encoding, error = _read_text(resolved)  # 按编码顺序解码
         if error:  # 读失败了（权限、被占用等）
@@ -459,7 +545,10 @@ class FileWrite(BaseTool):
                     return FileSaveFailure("覆盖已有文件之前，必须先用 file_read 读过它。")
                 if not record.complete and _approved_read is None:
                     return FileSaveFailure("只读取了部分内容，整体覆盖需要用户额外确认。局部修改请用 file_edit。")
-                original = _check_version(resolved, record).decode(record.encoding)
+                snapshot = _check_version(resolved, record)
+                if record.version:
+                    record = _ReadRecord(_digest(snapshot), record.encoding, False)
+                original = snapshot.decode(record.encoding)
                 content = _match_newlines(original, content)
             elif record is not None:
                 return FileSaveFailure("已读文件被移除，已拒绝重新创建。请确认路径。")
@@ -546,7 +635,10 @@ class FileEdit(BaseTool):
         if record is None:
             return FileSaveFailure(f"修改文件之前，必须先用 file_read 读过它。请先读：{_relative(resolved)}。")
         try:
-            text = _check_version(resolved, record).decode(record.encoding)
+            snapshot = _check_version(resolved, record)
+            if record.version:
+                record = _ReadRecord(_digest(snapshot), record.encoding, False)
+            text = snapshot.decode(record.encoding)
         except (OSError, ValueError) as e:
             return FileSaveFailure(f"修改文件失败：{e}")
 
@@ -663,7 +755,7 @@ class FileGlob(BaseTool):
         和 file_read / file_grep 一起并发时，没有让出点就会退化成串行。
         详见 FileRead.act 的注释。
         """
-        return await asyncio.to_thread(self._act, pattern, path)
+        return await _read_io(self._act, pattern, path)
 
     def _act(self, pattern, path):
         if not pattern or not isinstance(pattern, str):  # 没给模式就没法找
@@ -794,7 +886,7 @@ class FileGrep(BaseTool):
         再逐行跑正则。它和 file_read 并发时如果不同步让出，等于白并发。
         详见 FileRead.act 的注释。
         """
-        return await asyncio.to_thread(self._act, pattern, path, include, case_sensitive)
+        return await _read_io(self._act, pattern, path, include, case_sensitive)
 
     def _act(self, pattern, path, include, case_sensitive):
         if not pattern or not isinstance(pattern, str):

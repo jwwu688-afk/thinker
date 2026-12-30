@@ -1,10 +1,12 @@
-"""会话和串行子任务的运行状态。连接、工具定义和累计费用由进程共享。"""
+"""会话和子任务的运行状态。连接、工具定义和累计费用由进程共享。"""
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
+    from core.task_scheduler import TaskHandle
+    from core.foreground import StreamControl
     from tools.file_tools import _ReadRecord
     from tools.subagent.agent_spec import AgentSpec
 
@@ -15,6 +17,8 @@ class AgentContext:
     is_subagent: bool = False
     interrupted: bool = False
     model: Optional[str] = None
+    job: Optional["TaskHandle"] = field(default=None, repr=False)
+    stream_control: Optional["StreamControl"] = field(default=None, repr=False)
     last_summary: Optional[tuple[tuple[str, bytes], str]] = field(default=None, repr=False)
     todos: list = field(default_factory=list)
     read_files: dict[str, "_ReadRecord"] = field(default_factory=dict)
