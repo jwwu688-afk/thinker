@@ -92,6 +92,11 @@ def iter_stream_with_esc(iterator, esc, poll_interval=DEFAULT_POLL_INTERVAL):
             chunk_queue.put(("end", None))  # 正常读完
         except Exception as exc:  # noqa: BLE001 —— 原样转交给主线程抛
             chunk_queue.put(("error", exc))
+        finally:
+            # 生成器可能正被本线程 next()，由同一个线程关闭，避免并发 close。
+            close = getattr(iterator, "close", None)
+            if close is not None:
+                close()
 
     threading.Thread(target=_pump, name="thinker-stream-pump", daemon=True).start()
 
@@ -106,7 +111,7 @@ def iter_stream_with_esc(iterator, esc, poll_interval=DEFAULT_POLL_INTERVAL):
             if kind == "end":
                 return
             if kind == "error":
-                raise payload  # 把子线程的异常在主线程重新抛出，调用方的 fallback 才接得住
+                raise payload  # 把子线程的异常在主线程重新抛出，交给主线程判断失败类型
             yield payload
     finally:
         stop_pump.set()  # 无论怎么退出，都通知泵线程收工

@@ -421,6 +421,12 @@ D:\code\project\THINKER.md 当前目录，优先级最高
 
 复现实验及故障说明见[第 43 轮记录](docs/优化记录/43-第43轮-请求前预算与单任务压缩.md)。专项测试可运行 `python test/test_request_budget.py`。
 
+### 第 44 轮的流式回复与重试
+
+同一分片可以同时带正文、工具参数、结束原因和统计。Thinker 按这次请求收到的最后一份有效累计快照记账。达到长度上限、缺少结束标志或中途断开时，界面会显示原因，主会话保留已显示的文字并标记中断。执行工具需要收到完整的调用组、明确的 `tool_calls` 结束标志，并成功读完整条流。
+
+SDK 在建流时最多重试一次。只有 HTTP 400 或 422 明确指出流参数不受支持，Thinker 才改用普通请求一次。收到部分内容后断线会结束本轮。发送次数和用量复现实验见[第 44 轮记录](docs/优化记录/44-第44轮-流式回复完整性与重试边界.md)。
+
 ---
 
 ## 接入 MCP 外部工具
@@ -544,7 +550,7 @@ thinker mcp add duckduckgo -e HTTPS_PROXY=http://127.0.0.1:7890 -- C:/tools/duck
 │   ├── ui/                     # 显示与输入（theme 管配色符号，见 ui/README.md）
 │   └── mcp_servers/            # 示例 MCP 服务器（weather / calculator）
 ├── demo/plane/                 # 用 Thinker 写的浏览器小游戏（零依赖，含 Node 逻辑回归）
-├── test/                       # 42 个脚本式回归（不是 pytest）：压缩 / mcp / hooks / 模式 / 技能 / 会话 / 清理
+├── test/                       # 43 个脚本式回归（不是 pytest）：压缩 / mcp / hooks / 模式 / 技能 / 会话 / 清理
 ├── docs/
 │   ├── ROADMAP.md              # 还有什么没做、为什么这么排
 │   └── 优化记录/                # 49 份逐轮改动记录（含根因分析）
@@ -560,7 +566,7 @@ thinker mcp add duckduckgo -e HTTPS_PROXY=http://127.0.0.1:7890 -- C:/tools/duck
 
 ## 验证
 
-`test/` 下现在有 **42 个脚本**（都不是 pytest，直接 `python test/xxx.py`，靠打印的 ✓ 和退出码判定结果）。**全部可跑、全部离线**——不联网、不消耗模型额度。
+`test/` 下现在有 **43 个脚本**（都不是 pytest，直接 `python test/xxx.py`，靠打印的 ✓ 和退出码判定结果）。**全部可跑、全部离线**——不联网、不消耗模型额度。
 
 一条命令跑完全部，末尾给汇总：
 
@@ -681,7 +687,6 @@ Windows 控制台的老坑，已在第 16.2 轮整行自管重做。若仍异常
 | 子 Agent 白名单是工具粒度 | 只有 `file_read` / `cmd_runner` 这种粒度，没有"只允许 git diff"的写法；所以内置类型一律不给 `cmd_runner` |
 | 子 Agent 不能并行 | `ToolManager` / `Conversation` / `HistoryManager` 都是单例 + 类属性，硬并行会互相踩 |
 | 会话文件不会**自动**清理 | 只增不减，但 `/clean` 可以手动压缩归档或删除。刻意不做自动清理：启动时静默动用户的对话历史，出问题他只会觉得"记录怎么没了" |
-| 429 / 5xx 一次失败就降级 | 走非流式兜底，能用，但没有指数退避重试 |
 | 跨平台不完整 | Tab 补全、方向键、Esc 打断依赖 Windows 的 `msvcrt`，其他平台降级为原生输入 |
 | 状态栏不固定 | 长对话滚动后看不到底部状态 |
 

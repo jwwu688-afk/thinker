@@ -12,7 +12,7 @@
 #      这样累计花费（total_cost）才不会各算各的。
 # =============================================================================
 
-from openai import OpenAI  # 导入 OpenAI 官方 SDK，用它来发请求（兼容任何 OpenAI 格式的接口）
+from openai import APIConnectionError, APIStatusError, OpenAI  # 导入 OpenAI 官方 SDK，用它来发请求（兼容任何 OpenAI 格式的接口）
 from typing import Dict, Any, Optional, Generator, List, Tuple  # 导入类型标注工具，只为让代码更易读
 import json  # 导入 json 库，用来处理 JSON 格式的数据（大模型返回的东西就是 JSON）
 import os  # 导入 os 库，用来读取环境变量（比如 API 密钥）
@@ -21,8 +21,6 @@ import httpx  # 【第 27 轮】自建 HTTP 客户端，用来关掉"读取系�
 from dotenv import load_dotenv  # 导入工具函数：把 .env 文件里的配置读进环境变量
 from openai.types.chat import ChatCompletionMessage, ChatCompletionMessageFunctionToolCall
 # 上面这行导入两个"类型"：前者代表"模型的一条完整回复"，后者代表"一次工具调用申请"
-from openai.types.chat.chat_completion_message_function_tool_call import Function
-# 导入 Function 类型：用来装"工具名 + 参数字符串"
 
 
 # Load environment variables
@@ -30,17 +28,57 @@ load_dotenv()  # 立刻执行：把项目根目录 .env 文件里的 OPENAI_API_
 
 
 class StreamReadError(Exception):
-    """读流式响应时网络断了（2026-11-11 第 26 轮新增）
+    """区分连接、拒绝和解析失败，只有建流阶段明确拒绝流参数才能回退。"""
 
-    为什么单独定义一个类型，而不是继续 `raise Exception("Streaming API request failed: ...")`：
-      原写法把"网络抖动"和"代码 bug"统一成同一种 Exception，上层分不出来，
-      只能一视同仁地打一整屏 traceback。实际遇到的上游断流（peer closed connection
-      without sending complete message body）几乎都能靠非流式重试自愈，
-      给用户看二十行 httpx 调用栈纯属噪音。
+    def __init__(self, message, *, allow_fallback=False):
+        super().__init__(message)
+        self.allow_fallback = allow_fallback
 
-      用 `from e` 挂上原始异常后，上层可以顺着 `__cause__` 判断到底是
-      网络类（可自动重试、只需一行提示）还是真的代码出错（该打完整现场）。
-    """
+
+def _stream_failure(exc, *, opening):
+    if isinstance(exc, APIStatusError):
+        body = exc.body if isinstance(exc.body, dict) else {}
+        error = body.get("error", body)
+        if not isinstance(error, dict):
+            error = {}
+        detail = str(error.get("message", "")).lower()
+        unsupported = (error.get("code") in ("unsupported_parameter", "unsupported_value", "unknown_parameter")
+                       or any(t in detail for t in ("unsupported", "not supported", "does not support", "不支持")))
+        fallback = (opening and exc.status_code in (400, 422) and unsupported
+                    and error.get("param") in ("stream", "stream_options", "stream_options.include_usage"))
+        return StreamReadError(f"服务拒绝请求（HTTP {exc.status_code}）", allow_fallback=fallback)
+    if isinstance(exc, (APIConnectionError, httpx.TransportError)):
+        phase = "连接失败" if opening else "读取中断"
+        return StreamReadError(f"传输失败（{phase}，{type(exc).__name__}）")
+    return StreamReadError(f"本地响应处理异常（{type(exc).__name__}）")
+
+
+def _finish_message(message, reason, *, saw_calls=False):
+    """仅明确完成的整批函数调用可交给执行层。"""
+    message.finish_reason = reason
+    calls = message.tool_calls or []
+    if reason == "tool_calls":
+        ids = set()
+        for call in calls:
+            if not call.id or call.id in ids or not call.function.name:
+                reason = "incomplete_tool_calls"
+                break
+            ids.add(call.id)
+            try:
+                arguments = json.loads(call.function.arguments)
+            except (ValueError, TypeError, RecursionError):
+                arguments = None
+            if not isinstance(arguments, dict):
+                reason = "incomplete_tool_calls"
+                break
+        if not calls:
+            reason = "incomplete_tool_calls"
+    elif reason == "stop" and (calls or saw_calls):
+        reason = "incomplete_tool_calls"
+    if reason != "tool_calls":
+        message.tool_calls = None
+    message.completion_status = reason or "missing_finish_reason"
+    return message
 
 
 class ThinkingChunk:
@@ -189,6 +227,7 @@ class APIClient:
                 raise ValueError("OPENAI_MODEL environment variable not set")  # 报错
 
             self.client = OpenAI(
+                max_retries=1,  # 初次发送后，SDK 最多再尝试一次。
                 # 创建真正的 HTTP 客户端对象，后面的请求都靠它发
                 api_key=self.api_key,  # 把密钥传进去
                 base_url=self.base_url,  # 把接口地址传进去（换成 openrouter 之类的中转站）
@@ -394,20 +433,14 @@ class APIClient:
         self._cached_tokens += cached or 0
         self._prompt_tokens += total_input or 0
 
-    def get_completion(self, request_params: Dict[str, Any], model: Optional[str] = None) -> Tuple[Any, Any]:
+    def get_completion(self, request_params: Dict[str, Any], model: Optional[str] = None, *, fallback=False) -> Tuple[Any, Any]:
         """
         发一次"普通"请求（非流式）：等模型把话全部说完，一次性拿到结果。
 
         参数 request_params：一个字典，里面装着 messages（消息列表）、tools（工具清单）等
         返回：一个元组 (模型回复对象, token 用量)
         """
-        # 【Bug 修复 2026-11-10】先复制一份再改，不要动调用方传进来的那个字典。
-        #   为什么：conversation 的流式兜底用的是**同一个** request 对象——
-        #   流式先跑（get_completion_stream 往它里面写了 stream=True / stream_options），
-        #   失败后紧跟着把同一个对象交给本函数做"非流式重试"。
-        #   不复制的话，这次"非流式"请求实际还是流式的，SDK 返回的是 Stream 对象，
-        #   下面 .choices 直接抛 'Stream' object has no attribute 'choices'，
-        #   兜底就变成了"必然二次失败"，比没有兜底更让人困惑。
+        # 主请求和兼容回退共用同一份输入，修改副本以免污染原请求。
         request_params = dict(request_params)
 
         # 本函数的契约是"一次性拿到完整结果"，所以即使上游残留了流式参数也必须清掉。
@@ -420,49 +453,41 @@ class APIClient:
         #   为什么要读 request_params 里已有的值：改前这里是无条件覆盖，
         #   调用方就算在 request 里塞了 model 也会被抹掉，子 agent 的模型覆盖就永远不生效。
         request_params["model"] = model or request_params.get("model") or self.model
-        try:  # 开始"试一试"，如果里面出错会跳到 except
-            response = self.client.chat.completions.create(**request_params)
-            # ** 的意思是"把字典拆开当参数传进去"，等价于 create(messages=..., tools=..., model=...)
-            # 这一行就是真正在发网络请求，也是最慢的一行
-            message = response.choices[0].message  # 从返回结果里取出"模型的那条回复"（取第一个候选）
-            token_usage = response.usage  # 取出这次消耗了多少 token（字数统计）
-            self._record_usage(token_usage)  # 【第 6 轮】统一记账（花费 + 缓存命中）
+        # 明确拒绝流参数时切换一次，关闭回退请求自身的重试。
+        client = self.client.with_options(max_retries=0) if fallback else self.client
+        response = client.chat.completions.create(**request_params)
+        self._record_usage(response.usage)
+        choice = response.choices[0]
+        message = _finish_message(choice.message, choice.finish_reason)
+        if not fallback and message.completion_status != "stop":
+            raise ValueError(f"普通回复未完成（{message.completion_status}）")
+        return message, response.usage
 
-            return message, token_usage  # 把回复和用量一起返回给调用方
-        except Exception as e:  # 捕获任何异常，e 是错误信息本体
-            raise Exception(f"API request failed: {str(e)}")  # 包一层更好懂的错误提示，再抛出去
-
-    def get_completion_stream(self, request_params: Dict[str, Any]) -> Generator[str, None, None]:
+    def get_completion_stream(self, request_params: Dict[str, Any]) -> Generator[Any, None, None]:
         """
         发一次"流式"请求：模型说一点，我们就收一点。
 
         这是个"生成器函数"（函数体里有 yield），调用它不会立刻执行，
         而是返回一个可以一段段取值的对象，用 for 循环去取。
         """
-        # 【第 18 轮】流式请求也允许用 request 里指定的模型（子 agent 的 model 字段）。
-        #   改前这一行是无条件 `= self.model`，等于把"每个子 agent 可以用不同模型"
-        #   这条路彻底堵死——不管上层怎么传，发出去的都是全局模型。
-        #   这里用 get() 兜底：没有指定就退回全局，行为和改前完全一致。
-        # 【Bug 修复 2026-11-10】只改副本，不污染调用方的字典。
-        #   原来这里是直接往 request_params 里塞 stream=True / stream_options，
-        #   而调用方（conversation）之后还要拿同一个对象去发"非流式重试"，
-        #   于是那条重试请求也变成流式，拿到 Stream 对象后 .choices 崩掉。
-        #   放在函数体第一行（而不是 yield 之后）也有讲究：生成器要等到第一次 next()
-        #   才执行，但那时调用方还没机会改这个字典，复制出来就是调用时的真实参数。
+        # 先复制参数，保留任务指定的模型。流选项仅在副本中生效。
         request_params = dict(request_params)
         request_params["model"] = request_params.get("model") or self.model  # 填模型名（子 agent 可覆盖）
         request_params["stream"] = True  # 告诉接口：我要流式返回，别憋到最后才给我
         request_params["stream_options"] = {"include_usage": True}
         # 额外要求：最后也要告诉我用了多少 token（不加这句，流式模式下往往拿不到用量）
 
-        try:  # 开始试
+        try:
             stream = self.client.chat.completions.create(**request_params)
-            # 现在返回的不再是一个完整结果，而是一个"数据流"，可以用 for 循环一段段读
+        except Exception as exc:
+            raise _stream_failure(exc, opening=True) from exc
 
+        token_usage = None
+        finish_reason = None
+        try:
             full_content = ""  # 攒文字用的字符串，最后拼成完整的回复
-            tool_calls = []  # 攒工具调用申请用的列表
-            current_tool_call = None  # 记录"当前正在处理哪一条工具申请"
-            token_usage = None  # 记录 token 用量，一开始是空的
+            # 并行分片允许交错到达，末尾按 index 排序后再验证是否缺项。
+            tool_calls = {}
             # 【第 30 轮】工具参数心跳的累积字数与上次发送时刻。
             #   用 time.monotonic() 而不是 time.time()：前者不受系统时钟被用户/校时
             #   服务回拨影响，节流窗口不会突然变成负数或好几秒。
@@ -470,18 +495,18 @@ class APIClient:
             last_tool_heartbeat = time.monotonic()
 
             for chunk in stream:  # 一段一段地读数据流，每个 chunk 就是一小片
-                # Handle token usage information
-                if hasattr(chunk, 'usage') and chunk.usage:  # 如果这一片里带着用量信息
-                    token_usage = chunk.usage  # 记下来
-                    self._record_usage(token_usage)  # 【第 6 轮】统一记账
-                    continue  # 这一片只有用量、没有文字，直接跳过，处理下一片
-
-                # 【第 28 轮】先把"空 choices"挡掉。
-                #   流式末尾那个 usage chunk 常常是 choices: []，原来直接
-                #   chunk.choices[0] 会 IndexError；现在先取变量、再判断。
+                # usage 可能独占尾包，也可能与正文、结束标志同包。
+                if getattr(chunk, "usage", None) is not None:
+                    token_usage = chunk.usage
                 if not chunk.choices:
                     continue
-                delta = chunk.choices[0].delta
+                choice = chunk.choices[0]
+                if finish_reason is not None:
+                    raise ValueError("结束标志后又收到模型输出")
+                finish_reason = getattr(choice, "finish_reason", None)
+                delta = choice.delta
+                if delta is None:
+                    continue
 
                 # 【第 28 轮】推理模型的思考过程在 reasoning_content 里。
                 #   它不是 OpenAI 标准字段，SDK 不认，会被塞进 model_extra；
@@ -503,33 +528,30 @@ class APIClient:
                 if hasattr(delta, 'tool_calls') and delta.tool_calls:
                     # 如果这一片里带着"工具调用申请"（申请也是一点一点传过来的）
                     for tool_call_delta in delta.tool_calls:  # 一次可能有多个申请
-                        # 【第 30 轮】心跳计数：只要这一片带了工具名或参数字符就记账。
-                        #   放在 index 判断外面，是因为少数中转会先发 index=None 的分片，
-                        #   那同样是"网络还在动、模型正在准备工具"的证据，不该漏掉。
+                        # 先收集心跳，再按工具序号拼接同一批参数。
                         fn_delta = getattr(tool_call_delta, "function", None)
                         if fn_delta:
                             tool_pending_chars += len(fn_delta.name or "") + len(fn_delta.arguments or "")
-                        if tool_call_delta.index is not None:  # index 表示"这是第几个申请"
-                            # Ensure enough tool_calls slots
-                            while len(tool_calls) <= tool_call_delta.index:
-                                # 如果列表还不够长，就补一个"空壳子"占位
-                                tool_calls.append({
-                                    'id': None,  # 申请的编号，等会儿才传过来
-                                    'type': 'function',  # 类型固定是"函数调用"
-                                    'function': {'name': None, 'arguments': ''}  # 工具名和参数，先留空
-                                })
-
-                            current_tool_call = tool_calls[tool_call_delta.index]  # 定位到这一条
-
-                            if tool_call_delta.id:  # 如果这一片带了编号
-                                current_tool_call['id'] = tool_call_delta.id  # 记下来
-
-                            if tool_call_delta.function:  # 如果这一片带了函数信息
-                                if tool_call_delta.function.name:  # 带了工具名
-                                    current_tool_call['function']['name'] = tool_call_delta.function.name  # 记下来
-                                if tool_call_delta.function.arguments:  # 带了参数（参数是分片传的，所以要拼接）
-                                    current_tool_call['function']['arguments'] += tool_call_delta.function.arguments
-                                    # 注意这里是 += 而不是 =，因为参数会被切成好几片陆续传来
+                        index = tool_call_delta.index
+                        if index is None or index < 0:
+                            raise ValueError("工具分片缺少有效序号")
+                        if index not in tool_calls:
+                            tool_calls[index] = {
+                                "id": None, "type": "function",
+                                "function": {"name": None, "arguments": ""},
+                            }
+                        call = tool_calls[index]
+                        if tool_call_delta.id:
+                            if call["id"] not in (None, tool_call_delta.id):
+                                raise ValueError("同一工具调用的 ID 发生变化")
+                            call["id"] = tool_call_delta.id
+                        if fn_delta:
+                            function = call["function"]
+                            if fn_delta.name:
+                                if function["name"] not in (None, fn_delta.name):
+                                    raise ValueError("同一工具调用的名称发生变化")
+                                function["name"] = fn_delta.name
+                            function["arguments"] += fn_delta.arguments or ""
 
                     # 【第 30 轮】按时间节流把心跳交出去，让界面知道这段静默不是死机。
                     #   判断放在"一个 chunk 收完"而不是"每片 delta"，是为了把同一 chunk
@@ -542,24 +564,13 @@ class APIClient:
                         tool_pending_chars = 0
                         last_tool_heartbeat = time.monotonic()
 
-            # Convert tool_calls to OpenAI standard format
-            formatted_tool_calls = None  # 准备一个变量，装"整理好格式"的工具申请
-            if tool_calls and any(tc['id'] for tc in tool_calls):
-                # 如果攒到了申请，并且至少有一个带了编号（没编号的是残缺数据，要丢掉）
-                formatted_tool_calls = []  # 准备空列表
-                for tc in tool_calls:  # 逐个检查
-                    if tc['id'] and tc['function']['name']:  # 编号和工具名都齐了，才算有效
-                        formatted_tool_calls.append(
-                            # 把普通字典包装成 SDK 要求的对象类型，后面的代码才认得
-                            ChatCompletionMessageFunctionToolCall(
-                                id=tc['id'],  # 编号
-                                function=Function(
-                                    name=tc['function']['name'],  # 工具名
-                                    arguments=tc['function']['arguments']  # 参数字符串（此时还是 JSON 文本，没解析）
-                                ),
-                                type='function'  # 类型
-                            )
-                        )
+            # 并行批次中缺一项就整组停止，避免只执行前半批。
+            formatted_tool_calls = None
+            if finish_reason == "tool_calls" and tool_calls:
+                ordered = [tool_calls[i] for i in sorted(tool_calls)]
+                contiguous = max(tool_calls) == len(tool_calls) - 1
+                if contiguous and all(tc["id"] and tc["function"]["name"] for tc in ordered):
+                    formatted_tool_calls = [ChatCompletionMessageFunctionToolCall(**tc) for tc in ordered]
 
             # Return standard ChatCompletionMessage object
             message = ChatCompletionMessage(
@@ -574,16 +585,18 @@ class APIClient:
                 reasoning=None  # 推理过程字段，这里不用
             )
 
-            # Add usage information to the message for tracking
-            if token_usage:  # 如果拿到了用量
-                message.usage = token_usage  # 挂到消息对象上，让上层能读到
+            message.usage = token_usage
+            _finish_message(message, finish_reason, saw_calls=bool(tool_calls))
+        except Exception as exc:
+            raise _stream_failure(exc, opening=False) from exc
+        finally:
+            # 以本次请求最后收到的累计快照记一次。断流和关闭生成器也走这里。
+            try:
+                close = getattr(stream, "close", None)
+                if close is not None:
+                    close()
+            finally:
+                if token_usage is not None:
+                    self._record_usage(token_usage)
 
-            yield message  # 最后把这一整条消息交出去（这是流里的最后一片）
-        except Exception as e:  # 出错就捕获
-            # 【第 26 轮】从裸 Exception 改成 StreamReadError，并把原始异常挂在 __cause__ 上。
-            #   上层（conversation._run_one_iteration）靠 __cause__ 的类型链判断
-            #   "这是网络断了，还是代码写错了"：前者一行提示 + 静默重试，后者才打 traceback。
-            #   用 `raise ... from e` 而不是 `raise ...` 的原因：不带 from 时 Python 会把
-            #   原异常塞进 __context__，但它和"处理另一个异常时又出错"共用一个字段，
-            #   语义上会被 when=True 的链式打印混在一起，显式 from 更清楚。
-            raise StreamReadError(f"Streaming API request failed: {str(e)}") from e
+        yield message

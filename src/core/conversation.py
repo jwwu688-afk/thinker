@@ -28,7 +28,7 @@ import traceback  # traceback 库：程序出错时，用它把"出错的完整�
 from contextlib import contextmanager
 from core.agent_context import AgentContext, current_context, new_session_context
 from tools.todo_write import restored_todos
-from core.api_client import APIClient, ThinkingChunk, ToolCallChunk  # 导入 API 客户端：真正发请求给大模型的家伙；后两个是"模型还在动"的心跳
+from core.api_client import APIClient, StreamReadError, ThinkingChunk, ToolCallChunk  # 导入 API 客户端：真正发请求给大模型的家伙；后两个是"模型还在动"的心跳
 from core.commands import REGISTRY, handle_command, is_command  # 【第 14 轮】斜杠命令：在消息进历史之前截下来；【第 16 轮】REGISTRY 供 Tab 补全
 from core.hooks import HookRunner  # 【第 32 轮】生命周期 hook（SessionStart / PreToolUse / PostToolUse / SessionEnd）
 from core.limits import MAX_TOOL_OUTPUT_CHARS  # 【第 9 轮】输出上限统一到一处，不再各处各写一个数
@@ -89,71 +89,6 @@ __all__ = ["Conversation", "READ_ONLY_TOOLS"]
 
 _MAIN_AGENT_ONLY = frozenset({"task", "skill", "todo_write"})
 
-
-# =============================================================================
-# 【2026-11-11 第 26 轮】判断"这次失败要不要打一整屏 traceback"
-#
-# 背景：上游代理（.env 里的 OPENAI_BASE_URL）经常在读流到一半时断开，httpx 抛
-#   RemoteProtocolError: peer closed connection without sending complete message
-#   body (incomplete chunked read)。
-#
-#   这**不是** thinker 的代码有问题——下面 _run_one_iteration 的 except 里本来就有
-#   "改用非流式重试"的兜底，实测几乎每次都能立刻拿到完整回答。但原来的写法是
-#   不分青红皂白 print_exc()：屏幕上先一片红叉，再刷二十行 httpx 调用栈，
-#   然后模型正常把答案说完。用户记住的只有"它又报错了"。
-#
-# 所以按异常链分类：
-#   网络类（连不上 / 读超时 / 上游断流 / 5xx）→ 一行暗灰提示，安静重试；
-#   其他（TypeError、KeyError、解析失败……）→ 保持原样打完整现场，那是真 bug。
-# =============================================================================
-
-# 用「类名集合」而不是 isinstance 判断，两个原因：
-#   1. httpx / openai 的异常类在本项目里没有别的用处，为了判断类型去顶层 import
-#      它们，等于让"只想读历史/跑测试"的场景也被 SDK 绑架；
-#   2. 上游 SDK 迭代快（openai 的 APIConnectionError 就是继承 httpx 的），
-#      类可能搬家/改名，按名字匹配对版本漂移更宽容。
-_TRANSIENT_REASONS = (
-    # 顺序有讲究：先匹配越具体的（连接/断流），再匹配泛化的超时。
-    (("RemoteProtocolError", "ProtocolError", "ReadError", "NetworkError"), "上游断开连接"),
-    (("ConnectError", "ConnectTimeout", "APIConnectionError"), "连不上服务器"),
-    (("ReadTimeout", "WriteTimeout", "TimeoutException", "APITimeoutError"), "读取超时"),
-    (("InternalServerError",), "服务端 5xx"),
-    (("RateLimitError",), "触发限流（429）"),
-)
-
-
-def _iter_exception_chain(exc):
-    """从外层异常开始，沿 __cause__ / __context__ 一路吐到最内层（2026-11-11 第 26 轮新增）
-
-    为什么要走到底：api_client 把真正的异常包成了 StreamReadError，
-    外面看到的 type(e).__name__ 永远是 "StreamReadError"，只有顺着 __cause__
-    才能摸到 httpx.RemoteProtocolError。
-
-    用 id() 去重防环：raise A from B、B 又 from A 这种构造虽然少见，
-    但一旦成环，没去重的 while 会直接死循环——错误处理代码本身卡死最难查。
-    """
-    seen = set()
-    current = exc
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        yield current
-        current = current.__cause__ or current.__context__
-
-
-def _classify_transient(exc):
-    """这次异常能不能靠重试自愈（2026-11-11 第 26 轮新增）
-
-    返回 (是否网络类, 一行中文原因)。不是网络类时返回 (False, "")，
-    调用方据此决定"安静重试"还是"打完整 traceback"。
-
-    判断方式：把整条异常链上每一层的类名收进一个集合，再和关键词表求交集。
-    只看最内层是不够的——有些代理库会在外面再包一层自己的异常。
-    """
-    names = {type(e).__name__ for e in _iter_exception_chain(exc)}
-    for keywords, reason in _TRANSIENT_REASONS:
-        if names & set(keywords):
-            return True, reason
-    return False, ""
 
 
 # =============================================================================
@@ -943,6 +878,11 @@ class Conversation:
             if not should_continue:  # 该收尾了
                 return
 
+    def _save_partial_response(self, content, reason):
+        """主会话保留用户已经看到的片段。子任务交给 start_task 的失败分支收尾。"""
+        if content and content.strip() and not self.is_subagent:
+            self.add_message({"role": "assistant", "content": content + f"\n\n[{reason}]"})
+
     async def _run_one_iteration(self) -> bool:
         """单层迭代：问模型一次 → 处理它的回答（2026-11-06 第 8 轮从递归体拆出）
 
@@ -972,36 +912,18 @@ class Conversation:
         if self.context.model:
             request["model"] = self.context.model
 
-        # Start assistant response
-        # 【第 4 轮】圆点不再单独打印：它现在画在流式区域内部，
-        # 这样模型"只调工具不说话"时，屏幕上不会多出一个空圆点。
-
-        # Use streaming API for response
-        # 【第 26 轮】在 try 之前先把"已经显示到屏幕上的半截内容"初始化掉。
-        #   原来它只写在 try 内部（下面的 full_content = ""）。如果
-        #   get_completion_stream() 在**建立连接**时就抛异常——上游断流最常见的
-        #   形态——except 里那句 `if full_content.strip()` 会直接 NameError，
-        #   把一次本可自动重试的网络抖动升级成真正的崩溃。
         full_content = ""
-        try:  # 开始试：这一段是"收流式回复"
+        display_started = False
+        try:
             stream_generator = self._api_client.get_completion_stream(request)  # 拿到数据流
 
-            # Validate stream generator
-            if stream_generator is None:  # 如果压根没拿到流（说明前面就出问题了）
-                raise Exception("领取数据流失败：API 客户端没有返回任何内容")
-
-            response_message = None  # 准备装"模型这一轮的完整回复"
-            full_content = ""  # 准备攒"模型说的所有文字"
-            token_usage = None  # 准备装 token 用量
-
-            # Ensure stream_generator is iterable
-            try:  # 再试一层：确认拿到的确实能一段段读
-                iterator = iter(stream_generator)  # 把它变成"迭代器"
-            except TypeError:  # 如果转换失败，说明类型不对
-                raise Exception(f"返回的数据流无法逐段读取，类型是：{type(stream_generator)}")
+            response_message = None
+            token_usage = None
+            iterator = iter(stream_generator)
 
             # Start streaming display
-            self._ui_manager.start_stream_display()  # 开启"实时刷新显示"模式（界面上会动）
+            self._ui_manager.start_stream_display()
+            display_started = True
 
             # 【第 13 轮】开始监听 Esc。
             #   放 start() 之前先 reset()：上一轮可能按过 Esc，标志不清会让这一轮
@@ -1053,9 +975,6 @@ class Conversation:
                         if hasattr(chunk, 'usage') and chunk.usage:  # 如果它带着用量
                             token_usage = chunk.usage  # 记下来
                         break  # 已经拿到完整消息了，后面的不用再读，跳出循环
-                    elif hasattr(chunk, 'usage') and chunk.usage:  # 情况三：这是个独立的用量数据
-                        # This is standalone token usage information
-                        token_usage = chunk.usage  # 记下来
             except StreamInterrupted:
                 # 【第 18.7 轮】Esc 打断走这里，不再在循环体里 break。
                 #   为什么用异常：打断可能发生在"还没收到任何数据"的时候，
@@ -1065,10 +984,11 @@ class Conversation:
             finally:
                 if esc is not None:
                     esc.stop()  # 收掉监听线程
-
-            # End streaming display
-            # 中断时不打 `Cooked for Ns` 收尾行——那一轮根本没跑完，打上去是误导。
-            self._ui_manager.stop_stream_display(show_done=not interrupted)
+            if not interrupted and response_message is None:
+                raise StreamReadError("响应流提前结束，缺少最终消息")
+            done = not interrupted and response_message.completion_status in ("stop", "tool_calls")
+            display_started = False
+            self._ui_manager.stop_stream_display(show_done=done)
 
             # 【第 13 轮】被中断：保住已经说出来的部分，然后直接问用户下一步。
             if interrupted:
@@ -1092,63 +1012,40 @@ class Conversation:
                 self.add_message(self._user_message(user_input))
                 return True
 
-            # If no complete response message, create one
-            if response_message is None:  # 万一没收到"完整消息"（有些接口不返回）
-                response_message = self._create_simple_message(full_content)  # 就用攒下来的文字自己造一个
+        except Exception as error:
+            if display_started:
+                self._ui_manager.stop_stream_display(show_done=False)
+            if not isinstance(error, StreamReadError) or not error.allow_fallback or full_content:
+                label = str(error) if isinstance(error, StreamReadError) else f"本地处理失败（{type(error).__name__}）"
+                self._ui_manager.print_error(label)
+                self._save_partial_response(full_content, "回复中断")
+                return False
 
-        except Exception as e:  # 如果流式这一套失败了
-            # 【第 10 轮】异常路径也必须把等待动画收掉。
-            #   原来 stop_stream_display() 只写在 for 循环后面，网络中断或
-            #   解析出错时会直接跳到 except，spinner 线程就一直活着——
-            #   下一轮再启动一个，两个线程往同一行写，屏幕剧烈闪烁。
-            self._ui_manager.stop_stream_display(show_done=False)
-
-            # 【第 26 轮】先把异常分成"网络抖动"和"真 bug"两类，再决定怎么报。
-            #   网络类不打 traceback：它不是用户要处理的事，而且下面马上就会重试成功；
-            #   在这里刷二十行 httpx 调用栈，只会让人以为 CLI 崩了。
-            transient, reason = _classify_transient(e)
-            if transient:
-                self._ui_manager.print_info(f"流式响应被中断（{reason}），自动改用非流式重试……")
-                # 断在回答中途时，屏幕上已经有半截内容；非流式重试会再完整输出一遍，
-                # 用户看到"两段一模一样的开头"会以为程序抽风。提前说一句，避免误会。
-                if full_content.strip():
-                    self._ui_manager.print_info("上面已输出的半截作废，下面这条是完整回答。")
-            else:
-                self._ui_manager.print_error(f"处理流式响应时出错：{e}")  # 报错
-                self._ui_manager.print_info(f"错误类型：{type(e).__name__}")  # 打印错误类型
-                traceback.print_exc()  # 打印完整现场（只有非网络错误才值得看调用栈）
-
-            # Fallback to non-streaming mode
-            try:  # 再试：退一步，用"非流式"方式重发一次（不要逐字效果了，能拿到结果就行）
-                if not transient:  # 网络类在上面已经把"自动重试"说过了，别重复同一句话
-                    self._ui_manager.print_info("正在改用非流式模式重试……")
-                # 【2026-11-17 补】用 to_thread 跑：get_completion 是同步阻塞调用。
-                #   【原来为什么是问题】这条路径专门用来救"上游断流"，也就是本项目最高频的
-                #   故障。直接在协程里同步调用，会把整个事件循环冻住——等多久取决于模型：
-                #   SDK 默认超时 600 秒，一次慢响应就能让界面静止好几分钟。
-                #   期间 Esc 标志虽然被后台线程置上了，但检查点（iter_stream_with_esc）
-                #   根本没在跑；hook 子进程、MCP 的后台任务同样全停。用户体感是
-                #   "提示自动重试之后卡死"，比直接报错更难受。
-                #   【为什么这个写法是对的】同一个文件的 _summarize_messages（见下面
-                #   run_in_executor 那段注释）早就为同一个原因这么做了，这里照同一口径。
+            self._ui_manager.print_info("接口拒绝流式参数，改用普通请求一次。")
+            try:
                 response_message, token_usage = await asyncio.to_thread(
-                    self._api_client.get_completion, request
-                )  # 一次性拿完整结果（在线程里等，不占事件循环）
-                self._ui_manager.print_assistant_message(response_message.content)  # 把内容显示出来
+                    self._api_client.get_completion, request, fallback=True
+                )
+                if response_message.content:
+                    self._ui_manager.print_assistant_message(response_message.content)
+            except Exception as fallback_error:
+                self._ui_manager.print_error(f"普通请求失败（{type(fallback_error).__name__}）")
+                return False
 
-                # Update token usage in history manager
-                if token_usage:  # 如果拿到用量
-                    self._history_manager.update_token_usage(token_usage)  # 交给历史管理器记账
-
-            except Exception as fallback_error:  # 如果连非流式也失败了
-                self._ui_manager.print_error(f"非流式模式也失败了：{fallback_error}")
-                # Create error response
-                response_message = self._create_error_message(str(e))  # 造一条"出错提示"当作模型的回复
-                self._ui_manager.print_assistant_message(response_message.content)  # 显示出来
-                return False  # 【第 8 轮】彻底失败：让外层 while 停下来，别再往下走
-
-        if token_usage:  # 如果拿到了用量（流式成功时走这里）
-            self._history_manager.update_token_usage(token_usage)  # 记账
+        # 客户端统一累计费用。两条路径在这里更新一次当前历史页。
+        if token_usage is not None:
+            self._history_manager.update_token_usage(token_usage)
+        reason = response_message.completion_status
+        if reason not in ("stop", "tool_calls"):
+            detail = {
+                "length": "达到输出长度上限",
+                "content_filter": "服务过滤了回复",
+                "missing_finish_reason": "缺少结束标志",
+                "incomplete_tool_calls": "工具调用不完整",
+            }.get(reason, "未识别的结束标志")
+            self._ui_manager.print_error(f"回复未完成（{reason}），{detail}。已停止本轮处理。")
+            self._save_partial_response(response_message.content, detail)
+            return False
 
         # Add response to message history through history manager
         assistant_message = {
@@ -1722,26 +1619,6 @@ class Conversation:
             + "查命令输出请把命令写得更窄（例如加 include 过滤、或用 file_grep 精确定位）。] ...\n\n"
             + text[-tail_length:]
         )
-
-    def _create_simple_message(self, content):
-        """Create a simple message object.（自己造一个"回复对象"，模仿 SDK 的格式）"""
-        class SimpleMessage:  # 在函数内部临时定义一个类（用完就没人记得它了）
-            def __init__(self, content):  # 初始化方法
-                self.content = content  # 文字内容
-                self.role = "assistant"  # 角色固定是助手
-                self.tool_calls = None  # 没有工具申请
-
-        return SimpleMessage(content)  # 造一个返回
-
-    def _create_error_message(self, error_msg):
-        """Create an error message object.（造一个"出错回复对象"）"""
-        class ErrorMessage:  # 同样临时定义一个类
-            def __init__(self, error_msg):  # 初始化
-                self.content = f"抱歉，我遇到一个技术问题：{error_msg}"  # 给用户看的道歉文案
-                self.role = "assistant"  # 角色是助手
-                self.tool_calls = None  # 没有工具申请
-
-        return ErrorMessage(error_msg)  # 返回
 
     def print_streaming_content(self, content):
         """Delegate streaming content printing to UI manager (for compatibility).（转交给界面管理器显示）"""
