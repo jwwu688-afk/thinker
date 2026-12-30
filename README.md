@@ -427,6 +427,12 @@ D:\code\project\THINKER.md 当前目录，优先级最高
 
 SDK 在建流时最多重试一次。只有 HTTP 400 或 422 明确指出流参数不受支持，Thinker 才改用普通请求一次。收到部分内容后断线会结束本轮。发送次数和用量复现实验见[第 44 轮记录](docs/优化记录/44-第44轮-流式回复完整性与重试边界.md)。
 
+### 第 45 轮的调度器离线测试
+
+运行 `python test/test_task_scheduler.py` 可以观察两个子任务同时进入等待、第三项排队、取消、超时和独立收尾。专项脚本使用本地替身。生产会话中的 `task` 仍串行运行。
+
+如果一个任务已经超时，它占用的模型连接还可能等待读取结束。调度器会继续统计这些占用，在线程真实退出后才把名额交给下一次请求。事件顺序、示例代码和计费口径见[第 45 轮记录](docs/优化记录/45-第45轮-子任务调度器与离线验收.md)。
+
 ---
 
 ## 接入 MCP 外部工具
@@ -550,7 +556,7 @@ thinker mcp add duckduckgo -e HTTPS_PROXY=http://127.0.0.1:7890 -- C:/tools/duck
 │   ├── ui/                     # 显示与输入（theme 管配色符号，见 ui/README.md）
 │   └── mcp_servers/            # 示例 MCP 服务器（weather / calculator）
 ├── demo/plane/                 # 用 Thinker 写的浏览器小游戏（零依赖，含 Node 逻辑回归）
-├── test/                       # 43 个脚本式回归（不是 pytest）：压缩 / mcp / hooks / 模式 / 技能 / 会话 / 清理
+├── test/                       # 44 个脚本式回归（不是 pytest）：压缩 / mcp / hooks / 模式 / 技能 / 会话 / 清理
 ├── docs/
 │   ├── ROADMAP.md              # 还有什么没做、为什么这么排
 │   └── 优化记录/                # 49 份逐轮改动记录（含根因分析）
@@ -566,7 +572,7 @@ thinker mcp add duckduckgo -e HTTPS_PROXY=http://127.0.0.1:7890 -- C:/tools/duck
 
 ## 验证
 
-`test/` 下现在有 **43 个脚本**（都不是 pytest，直接 `python test/xxx.py`，靠打印的 ✓ 和退出码判定结果）。**全部可跑、全部离线**——不联网、不消耗模型额度。
+`test/` 下现在有 **44 个脚本**（都不是 pytest，直接 `python test/xxx.py`，靠打印的 ✓ 和退出码判定结果）。**全部可跑、全部离线**——不联网、不消耗模型额度。
 
 一条命令跑完全部，末尾给汇总：
 

@@ -38,7 +38,7 @@ docs/优化记录/    每轮改动的详细记录
 thinker
 
 # 验证：全部离线（不联网、不消耗模型额度）
-#   43 个 Python 脚本一条命令跑完，末尾给"通过 / 假绿 / 失败"汇总和失败清单；
+#   44 个 Python 脚本一条命令跑完，末尾给"通过 / 假绿 / 失败"汇总和失败清单；
 #   --list 只看会跑哪些，-k 关键字 只跑匹配的。单项调试仍可直接 python test/xxx.py。
 python test/run_all.py
 python -m compileall -q src
@@ -137,7 +137,7 @@ argument-hint: [文件路径]
 - **注释用中文，解释"为什么"而不是"是什么"**。这是项目最重要的风格，每个非平凡的决定都要写清背景和踩过的坑。
 - 每个文件顶部有一段 `# =====` 包围的说明，讲这个文件在整体里负责什么。
 - 改动涉及行为时，注释里标注轮次，例如 `【2026-11-07 第 11 轮】`，方便对照 `docs/优化记录/`。
-- 自动化测试分两块：`test/` 下 43 个离线 Python 脚本（一条命令 `python test/run_all.py` 跑完并汇总，失败返回非 0），以及 `demo/plane/test/game.test.js`（Node 逻辑，要 `node`）。它们**都不联网、不消耗模型额度**——这是硬要求，因为跑一次回归就烧一次钱的话，没人会跑。**需要真调模型**的验证脚本不要提交进仓库，放到 `D:/workbuddy/` 下的临时目录里自测。
+- 自动化测试分两块：`test/` 下 44 个离线 Python 脚本（一条命令 `python test/run_all.py` 跑完并汇总，失败返回非 0），以及 `demo/plane/test/game.test.js`（Node 逻辑，要 `node`）。它们**都不联网、不消耗模型额度**——这是硬要求，因为跑一次回归就烧一次钱的话，没人会跑。**需要真调模型**的验证脚本不要提交进仓库，放到 `D:/workbuddy/` 下的临时目录里自测。
 - **MCP 配置的路径只有一个真源**：`tools/mcp_config.resolve_config_path()`。运行时（`MCPClient`）和命令行（`thinker mcp`）都调它。不要在别处再拼 `~/.thinker/mcp.json`，否则会出现"命令写进 A、程序读 B"。
 - **改配置用"严格读"，运行时用"容错读"，两者不要合并**：`mcp_config.load_config_dict()` 读不懂就抛错（保证不会把用户文件写坏）；`server_config.MCPConfig` 坏一条跳一条（保证程序能启动）。目标不同，混在一起两边都会做错。
 - 界面上的符号和颜色只能从 `ui/theme.py` 取，不要在各处硬编码。
@@ -238,6 +238,7 @@ print(f'有效行 {total}，注释 {c+doc}，占比 {(c+doc)/total:.0%}')
 - **子 agent 的工具白名单是「工具粒度」，不是「命令粒度」**。给了 `cmd_runner` 就等于给了全部命令，做不到"只允许 git diff"。所以内置 `explore` 的白名单只有 `file_glob/file_grep/file_read` 三个只读工具——这也是它全程零审批的前提：审批判定（`permissions.classify`）不看"当前是不是子 agent"，只要工具要问就一定会问（第 18 轮）。
 - **待办和读取记录归 `AgentContext` 管理**。进程可以共享工具定义和 MCP 连接。主会话清空或成功切换时创建新上下文，恢复时只从匹配的成功回执重建待办，文件读取记录始终清空。工具通过 `current_context()` 取得当前状态。
 - **子任务使用 `Conversation._task_scope` 和 `HistoryManager.task_page`**。子任务有独立的授权范围、模型覆盖、消息页和用量页。进入失败、正常返回、Esc、异常和协程取消均走同一套清理。主任务与子任务共用 API 费用累计。当前只支持串行派发。
+- **第 45 轮调度器按会话与任务 ID 管理一级子任务**。`core/task_scheduler.py` 的模型名额由父任务和子任务共享。父模型调用先结束，之后才能等子任务。耗时、步数与预算按任务登记，子任务共享会话的调度总额。实际 SDK 费用沿用现有统计。取消后检查 `occupancy.draining` 以及 `occupancy.closing`，等到底层 Future 完成才释放请求名额。`python test/test_task_scheduler.py` 使用事件控制离线替身，真实会话接入需独立管理历史页和权限。
 - **子 agent 只有内置这一种来源**。第 18 轮先做过 `.thinker/agents` + `~/.thinker/agents` 两层目录，后来按需求整套删掉了。加类型要在 `src/tools/subagent/builtin_agents.py` 里加一个 `AgentSpec` 常量；**不要再把目录扫描加回来**——那会带回优先级、同名覆盖、来源标注三个概念，而维护定义的只有一个人。原来有一条 `test_project_dir_is_ignored` 专门盯着这件事，测试已随套件移除——加回去之前先想清楚这条约束还在不在。
 - **技能的元数据是注册期快照，正文才是实时的**。改了 `name` / `description` / 两个布尔要 `/skills reload`（它们进了工具说明书和 `REGISTRY`）；只改正文不用——`skill_spec.render()` 每次都从磁盘现读。别把这两件事混成一句"技能支持热更新"，不然用户会以为改了描述立刻生效。
 - **子 Agent 不可使用 `task`、`skill` 或 `todo_write`**。清单层和执行层都要检查。子任务的工具提醒只说明当前工作模式，主会话的待办不应出现在其中。
