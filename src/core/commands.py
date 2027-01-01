@@ -613,7 +613,8 @@ async def cmd_clean(conversation, args: str) -> None:
 
     ui.print_warning(
         f"{report['old_count']} 个会话超过 {_CLEAN_OLD_DAYS} 天没动过，"
-        f"共 {_human_size(report['old_bytes'])}。"
+        f"会话文件共 {_human_size(report['old_bytes'])}，"
+        f"可确认的工具原文另占 {_human_size(report.get('output_bytes', 0))}。"
     )
 
     # 用编号选择而不是 y/n：两个动作都是"要动手"，y/n 表达不了区别。
@@ -621,7 +622,7 @@ async def cmd_clean(conversation, args: str) -> None:
         "要怎么处理这些旧会话？",
         [
             "压缩归档（数据不丢，/resume 里仍然看得到）",
-            "删除会话及其命令日志（不可恢复）",
+            "删除会话、命令日志及可确认的工具原文（不可恢复）",
         ],
     )
 
@@ -666,7 +667,7 @@ async def cmd_clean(conversation, args: str) -> None:
     # 用编号确认，让他明确说出"确认删除"。
     ui.print_warning(
         f"即将删除 {report['old_count']} 个会话文件（{_human_size(report['old_bytes'])}），"
-        f"删除后无法恢复。"
+        f"另有 {_human_size(report.get('output_bytes', 0))} 工具原文及对应命令日志，删除后无法恢复。"
     )
     confirm = await ui.get_numbered_choice(
         "确认删除吗？",

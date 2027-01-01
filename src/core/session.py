@@ -477,6 +477,7 @@ class SessionStore:
         old_paths: List[Path] = []
         versions = {}
         old_bytes = 0
+        output_bytes = 0
 
         for path in files:
             try:
@@ -493,6 +494,7 @@ class SessionStore:
                 versions[path] = _version(stat)
                 old_paths.append(path)
                 old_bytes += stat.st_size
+                output_bytes += sum(v[2] for v in _saved_outputs(path).values())
 
         return {
             "count": len(files),
@@ -500,6 +502,7 @@ class SessionStore:
             "archived_count": archived_count,
             "old_count": len(old_paths),
             "old_bytes": old_bytes,
+            "output_bytes": output_bytes,
             "old_paths": old_paths,
             "versions": versions,
             # files 是倒序（新的在前），所以最后一个就是最早创建的那个
@@ -542,9 +545,21 @@ class SessionStore:
             path = Path(raw)
             try:
                 original = _cleanup_candidate(path, versions, active)
+                owned = _saved_outputs(path)
+                # 扫描回执期间会话可能被续写，删除前再核对一次用户确认的版本。
+                _cleanup_candidate(path, versions, active)
                 path.unlink()
                 report["count"] += 1
                 report["freed_bytes"] += original.st_size
+                for target, expected in owned.items():
+                    try:
+                        if target.parent.is_symlink() or target.parent.resolve() != target.parent:
+                            continue
+                        _cleanup_candidate(target, owned, None)
+                        target.unlink()
+                        report["freed_bytes"] += expected[2]
+                    except OSError as exc:
+                        report["failed"].append(f"{target.name} 原文清理失败（{exc}）")
                 try:
                     report["freed_bytes"] += clean_command_logs(session_key_from_path(path))
                 except OSError as exc:
@@ -588,6 +603,44 @@ class SessionStore:
             return Path(path)
         store, _ = cls.open_for_resume(path)
         return store.path
+
+
+def _saved_outputs(path):
+    """回执和工具 ID 双重核对，绝不直接删除消息里给出的路径。"""
+    from core.tool_output_store import _directory, _safe_component, session_key_from_path
+
+    found = {}
+    try:
+        if path.is_symlink() or path.suffix != ".jsonl":
+            return found
+        folder = _directory(session_key_from_path(path))
+        if not folder.is_dir() or not any(folder.glob("*.txt")):
+            return found
+        with path.open(encoding="utf-8-sig", errors="replace") as stream:
+            for line in stream:
+                if "tool_call_id" not in line:
+                    continue
+                try:
+                    msg = json.loads(line)["message"]
+                except (ValueError, TypeError, KeyError):
+                    continue
+                if not isinstance(msg, dict) or msg.get("role") != "tool":
+                    continue
+                key = msg.get("tool_call_id")
+                if not isinstance(key, str) or not key:
+                    continue
+                target = folder / (_safe_component(key, "call") + ".txt")
+                content = msg.get("content")
+                if isinstance(content, list):
+                    content = "".join(str(b.get("text", "")) for b in content if isinstance(b, dict))
+                if f"完整输出已保存到：{target}（共 " not in str(content):
+                    continue
+                if not target.is_symlink() and target.is_file():
+                    found[target] = _version(target.stat())
+    except OSError:
+        # 原文无法核实时保留它，会话本身仍可单独清理。
+        pass
+    return found
 
 
 def _cleanup_candidate(path, versions, active):

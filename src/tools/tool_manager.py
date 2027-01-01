@@ -40,6 +40,7 @@ from .mcp_client.client import MCPClient  # 导入 MCP 客户端（负责连外�
 #   · 超过 6 秒还没连完的，多半是网络慢或在下载依赖，继续等下去收益很低。
 #   超时不是失败：后台任务继续跑，MCP 工具在下一轮清单里出现。
 MCP_READY_TIMEOUT = 6.0
+MCP_LIST_TIMEOUT = 10.0
 
 # 【2026-11-18】边连边注册的轮询间隔（秒）。
 #
@@ -128,6 +129,7 @@ class ToolManager:
             asyncio.get_running_loop()  # 看看现在有没有事件循环
         except RuntimeError:  # 没有，就先不启动
             return
+        self._waited_for_mcp = False
         self.register_mcp_task = asyncio.create_task(self._register_mcp_tool())
 
     async def _register_mcp_tool(self):
@@ -158,7 +160,7 @@ class ToolManager:
                     continue
                 registered.add(name)  # 先标记：无论下面成功失败，都不再重复处理
                 try:
-                    response = await session.list_tools()  # 问它："你都有什么工具？"
+                    response = await asyncio.wait_for(session.list_tools(), timeout=MCP_LIST_TIMEOUT)  # 问它："你都有什么工具？"
                     self._register_server(name, session, response.tools)
                 except Exception as e:  # 这个服务器出问题了
                     # 【2026-11-07 第 13.1 轮】退出瞬间的失败不是失败。
@@ -171,6 +173,8 @@ class ToolManager:
                     # 【第 31 轮】同样把原因记回客户端：这条服务器"连上了但没工具"，
                     #   /mcp 里要能和"连不上"区分开（两者排查方向完全不同）。
                     reason = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+                    if isinstance(e, asyncio.TimeoutError):
+                        reason = f"list_tools 超时（{MCP_LIST_TIMEOUT:g} 秒）"
                     self._mcp_client.note_tool_error(name, reason)
                     print(f"[MCP] 获取工具列表失败：{reason}（服务器 {name}，已跳过）")
 
@@ -275,7 +279,10 @@ class ToolManager:
                 这两条规则可以各管各的，不用在调用处手工求差集。
         """
         self._ensure_mcp_registration()  # 【2026-11-06 第 2 轮新增】确保后台注册任务已启动
-        if self.register_mcp_task is not None:  # 启动了才需要等
+        if self.register_mcp_task is not None and (
+                self.register_mcp_task.done() or not getattr(self, "_waited_for_mcp", False)):
+            # 注册继续在后台运行。后续轮次直接用当前可见的工具。
+            self._waited_for_mcp = True
             # 【2026-11-18】原来这里是裸 `await self.register_mcp_task`，没有任何上限。
             #   实测：本机配了 5 个服务器（github / 12306 / duckduckgo 三个走 npx），
             #   连测两次都是 20 秒以上还没连完，而这段时间屏幕完全静止——
@@ -297,7 +304,7 @@ class ToolManager:
             except asyncio.TimeoutError:
                 # 走 stderr：这是运行状态提示，不该混进正常输出流（会被当成回答的一部分）
                 print(
-                    f"[MCP] 服务器仍在连接（>{MCP_READY_TIMEOUT:g}s），本轮先用内置工具；"
+                    f"[MCP] 服务器仍在连接（>{MCP_READY_TIMEOUT:g}s），本轮先用已就绪工具；"
                     f"连上后下一轮自动可用。",
                     file=sys.stderr,
                 )

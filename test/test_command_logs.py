@@ -1,6 +1,8 @@
 # 第 47 轮。真实本地子进程与临时会话，禁止依赖外部服务。
 import asyncio
+import os
 import sys
+import time
 import tempfile
 import unittest
 from pathlib import Path
@@ -74,6 +76,34 @@ class CommandLogs(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(result.logs[0].path)
             self.assertFalse(list(self.root.rglob("*.tmp")))
             self.assertEqual(result.logs[1].path.read_bytes(), b"ERROR-MID")
+
+    async def test_clean_referenced_text_only(self):
+        with patch("core.session.SESSIONS_DIR", self.root):
+            session = SessionStore.create()
+            path = session.path
+            conv = object.__new__(Conversation)
+            conv._session = session
+            preview = conv._externalize_tool_output("长" * 80000, {"id": "log1"})
+            target = next(self.root.rglob("log1.txt"))
+            other = target.with_name("other.txt")
+            other.write_text("keep")
+            message = {"role": "tool", "tool_call_id": "log1",
+                       "content": [{"type": "text", "text": preview}]}
+            session.append_message(message)
+            session.append_message(message)
+            size = target.stat().st_size
+            # 使用实际的 30 天筛选条件，避开 Windows 文件时间精度边界。
+            old = time.time() - 40 * 86400
+            os.utime(path, (old, old))
+            report = SessionStore.usage_report(days=30)
+            self.assertEqual(report["output_bytes"], size)
+            self.assertEqual(SessionStore.usage_report(days=30, active=path)["output_bytes"], 0)
+            self.assertEqual(SessionStore.delete_sessions([path], active=path)["count"], 0)
+            self.assertTrue(target.exists())
+            result = SessionStore.delete_sessions([path], versions=report["versions"])
+            self.assertEqual(result["freed_bytes"], report["old_bytes"] + size)
+            self.assertFalse(target.exists())
+            self.assertTrue(other.exists())
 
     async def test_receipt_resume_and_clean(self):
         with patch("core.session.SESSIONS_DIR", self.root):

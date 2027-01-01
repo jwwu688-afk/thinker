@@ -71,6 +71,23 @@ async def dispatch(conv, name):
 
 
 class IdentityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_discovery_timeout_and_first_wait_only(self):
+        slow = session("slow", "x")
+        fast = session("fast", "ok")
+        slow.list_tools.side_effect = asyncio.Event().wait
+        manager = manager_for({"slow": slow, "fast": fast})
+        with patch("tools.tool_manager.MCP_LIST_TIMEOUT", 0.1), patch(
+                "tools.tool_manager.MCP_READY_TIMEOUT", 0.01):
+            worker = manager.register_mcp_task = asyncio.create_task(manager._register_mcp_tool())
+            await manager.get_tools_description()
+            self.assertFalse(worker.done())
+            with patch("tools.tool_manager.asyncio.wait_for", side_effect=AssertionError("重复等待")):
+                await manager.get_tools_description()
+            await asyncio.wait_for(worker, 2)
+            self.assertIn("list_tools 超时", manager._mcp_client.tool_errors["slow"])
+            self.assertIn("fast", manager._mcp_client.tool_names)
+            slow.list_tools.assert_awaited_once()
+
     async def test_registration_order_and_builtin(self):
         for order in (("a", "b"), ("b", "a")):
             services = {s: session(s, "file_read", "lookup") for s in order}
